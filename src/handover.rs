@@ -29,10 +29,10 @@ use rustix::io::FdFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Daemon, Mount, fuse_config};
-use crate::fs::{AgyFs, Handle, Node, State};
+use crate::fs::{AgyFs, Handle, Node, SharedHandle, State};
 use crate::log;
 use crate::paths::Paths;
-use crate::shared::{RegistrySnap, Shared, shared_kind};
+use crate::shared::{Owner, RegistrySnap, Shared, shared_kind};
 
 pub const STATE_VERSION: u32 = 1;
 const SETTLE: Duration = Duration::from_secs(1);
@@ -67,6 +67,8 @@ struct FsSnap {
     next_fh: u64,
     inodes: Vec<(u64, NodeSnap)>,
     handles: Vec<(u64, HandleSnap)>,
+    #[serde(default)]
+    file_inos: Vec<(u64, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,7 +85,10 @@ enum HandleSnap {
         name: String,
         buf: Vec<u8>,
         dirty: bool,
-        pid: u32,
+        #[serde(default)]
+        append: bool,
+        #[serde(default)]
+        instance: Option<u64>,
     },
 }
 
@@ -154,6 +159,12 @@ pub fn watch_exe(d: Arc<Daemon>) {
         inotify::add_watch(&fd, dir, flags)?;
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&fd, &mut buf);
+        if let Some(id) = watch.settled_replacement()
+            && let Err(e) = perform(&d, &path)
+        {
+            log!("handover failed, keeping current daemon: {e:#}");
+            watch.rejected = Some(id);
+        }
         loop {
             let event = reader.next()?;
             if event.file_name().map(|n| n.to_bytes()) != Some(name.as_slice()) {
@@ -236,22 +247,18 @@ fn snap_state(st: &State, fds: &mut Vec<RawFd>) -> FsSnap {
                         fds.push(f.as_raw_fd());
                         HandleSnap::File(f.as_raw_fd())
                     }
-                    Handle::Shared {
-                        name,
-                        buf,
-                        dirty,
-                        pid,
-                        ..
-                    } => HandleSnap::Shared {
-                        name: name.to_string(),
-                        buf: buf.clone(),
-                        dirty: *dirty,
-                        pid: *pid,
+                    Handle::Shared(h) => HandleSnap::Shared {
+                        name: h.name.to_string(),
+                        buf: h.buf.clone(),
+                        dirty: h.dirty,
+                        append: h.append,
+                        instance: h.owner.instance,
                     },
                 };
                 (*fh, h)
             })
             .collect(),
+        file_inos: st.file_ino.iter().map(|(f, i)| (*f, *i)).collect(),
     }
 }
 
@@ -262,9 +269,14 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
     if version != STATE_VERSION {
         bail!("new binary uses handover state v{version}, this daemon writes v{STATE_VERSION}");
     }
+    // Held until exec: no registration, mount change or FUSE request may run,
+    // no instance connection may close (its descriptor number is recorded),
+    // and no child may be spawned while descriptors lose close-on-exec.
     let _setup = d.setup_lock.lock().unwrap();
     let mounts = d.mounts.lock().unwrap();
     let _frozen = d.gate.write().unwrap();
+    let conns_guard = d.conns.lock().unwrap();
+    let _no_spawn = d.spawn_lock.write().unwrap();
 
     let mut fds = vec![d.listener_fd, d.lock_fd.as_raw_fd()];
     let mut mount_snaps = Vec::new();
@@ -281,13 +293,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
             fs: snap_state(&st, &mut fds),
         });
     }
-    let conns: Vec<(u64, RawFd)> = d
-        .conns
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (*k, *v))
-        .collect();
+    let conns: Vec<(u64, RawFd)> = conns_guard.iter().map(|(k, v)| (*k, *v)).collect();
     fds.extend(conns.iter().map(|c| c.1));
     let snap = Snapshot {
         version: STATE_VERSION,
@@ -322,7 +328,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
     Err(err).context("exec new binary")
 }
 
-fn restore_state(fs: FsSnap) -> State {
+fn restore_state(account: u32, fs: FsSnap) -> State {
     let mut st = State {
         next_ino: fs.next_ino,
         next_fh: fs.next_fh,
@@ -347,20 +353,23 @@ fn restore_state(fs: FsSnap) -> State {
                 name,
                 buf,
                 dirty,
-                pid,
+                append,
+                instance,
             } => match shared_kind(&name) {
-                Some((name, kind)) => Handle::Shared {
+                Some((name, kind)) => Handle::Shared(SharedHandle {
                     name,
                     kind,
                     buf,
                     dirty,
-                    pid,
-                },
+                    append,
+                    owner: Owner { account, instance },
+                }),
                 None => continue,
             },
         };
         st.handles.insert(fh, h);
     }
+    st.file_ino = fs.file_inos.into_iter().collect();
     st
 }
 
@@ -399,7 +408,6 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
     let shared = Arc::new(Shared::restore(paths.real.clone(), snap.registry));
     let gate = Arc::new(RwLock::new(()));
     let mut mounts = HashMap::new();
-    let mut resend = Vec::new();
     for m in snap.mounts {
         let ap = paths.account(m.account);
         let fs = AgyFs::with_state(
@@ -408,11 +416,14 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
             ap.store.clone(),
             Arc::clone(&shared),
             Arc::clone(&gate),
-            restore_state(m.fs),
+            restore_state(m.account, m.fs),
         );
         let state = fs.state_handle();
         let fuse = unsafe { OwnedFd::from_raw_fd(m.fuse_fd) };
         let keep = rustix::io::fcntl_dupfd_cloexec(&fuse, 0)?;
+        // Re-queue requests the old process read but never answered, before
+        // any new reader starts, so nothing read from now on is replayed.
+        notify_resend(fuse.as_fd());
         let version = Version(m.proto.0, m.proto.1);
         let negotiated = InitFlags::from_bits_retain(m.negotiated);
         let caps = InitFlags::from_bits_retain(m.capabilities);
@@ -427,7 +438,6 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         )
         .spawn()
         .with_context(|| format!("resume account {}", m.account))?;
-        resend.push(rustix::io::fcntl_dupfd_cloexec(&keep, 0)?);
         mounts.insert(
             m.account,
             Mount {
@@ -453,10 +463,8 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         handovers: snap.handovers,
         wake: (Mutex::new(false), std::sync::Condvar::new()),
         poll_wake: (Mutex::new(false), std::sync::Condvar::new()),
+        spawn_lock: RwLock::new(()),
     });
-    for fd in &resend {
-        notify_resend(fd.as_fd());
-    }
     for (id, fd) in snap.conns {
         daemon.conns.lock().unwrap().insert(id, fd);
         let d = Arc::clone(&daemon);
@@ -488,19 +496,23 @@ mod tests {
         let path = st.ino(Node::Path(PathBuf::from("/s/token")));
         let devnull = File::open("/dev/null").unwrap();
         let file_fh = st.add_handle(Handle::File(devnull));
-        let shared_fh = st.add_handle(Handle::Shared {
-            name: "settings.json",
-            kind: Kind::Json,
-            buf: b"{}".to_vec(),
+        let shared_fh = st.add_handle(Handle::Shared(SharedHandle {
+            name: "history.jsonl",
+            kind: Kind::Lines,
+            buf: b"x\n".to_vec(),
             dirty: true,
-            pid: 42,
-        });
+            append: true,
+            owner: Owner {
+                account: 4,
+                instance: Some(9),
+            },
+        }));
         let mut fds = Vec::new();
         let snap = snap_state(&st, &mut fds);
         assert_eq!(fds.len(), 1);
         let json = serde_json::to_vec(&snap).unwrap();
         std::mem::forget(st);
-        let back = restore_state(serde_json::from_slice(&json).unwrap());
+        let back = restore_state(4, serde_json::from_slice(&json).unwrap());
         assert_eq!(back.by_ino[&root], Node::Root);
         assert_eq!(
             back.by_ino[&shared],
@@ -510,20 +522,43 @@ mod tests {
         assert_eq!(back.by_node[&Node::Path(PathBuf::from("/s/token"))], path);
         assert!(matches!(back.handles[&file_fh], Handle::File(_)));
         match &back.handles[&shared_fh] {
-            Handle::Shared {
-                name,
-                buf,
-                dirty,
-                pid,
-                ..
-            } => {
+            Handle::Shared(h) => {
                 assert_eq!(
-                    (*name, buf.as_slice(), *dirty, *pid),
-                    ("settings.json", &b"{}"[..], true, 42)
+                    (h.name, h.kind, h.buf.as_slice()),
+                    ("history.jsonl", Kind::Lines, &b"x\n"[..])
+                );
+                assert!(h.dirty && h.append);
+                assert_eq!(
+                    h.owner,
+                    Owner {
+                        account: 4,
+                        instance: Some(9)
+                    }
                 );
             }
             Handle::File(_) => panic!("expected shared handle"),
         }
         assert_eq!((back.next_ino, back.next_fh), (3, 2));
+    }
+
+    #[test]
+    fn reads_v1_snapshots_from_older_daemons() {
+        let old = r#"{"next_ino":2,"next_fh":1,"inodes":[[1,"Root"],[2,{"Shared":"settings.json"}]],
+            "handles":[[1,{"Shared":{"name":"settings.json","buf":[123,125],"dirty":false,"pid":42}}]]}"#;
+        let back = restore_state(3, serde_json::from_str(old).unwrap());
+        match &back.handles[&1] {
+            Handle::Shared(h) => {
+                assert!(!h.append);
+                assert_eq!(
+                    h.owner,
+                    Owner {
+                        account: 3,
+                        instance: None
+                    }
+                );
+                assert_eq!(h.buf, b"{}");
+            }
+            Handle::File(_) => panic!("expected shared handle"),
+        }
     }
 }

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
@@ -33,6 +33,7 @@ use crate::usage;
 
 const UNMOUNT_GRACE: Duration = Duration::from_secs(5);
 const EXIT_IDLE: Duration = Duration::from_secs(30);
+const UNMOUNT_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Mount {
     pub(crate) session: Option<BackgroundSession>,
@@ -55,6 +56,9 @@ pub(crate) struct Daemon {
     pub(crate) handovers: u32,
     pub(crate) wake: (Mutex<bool>, Condvar),
     pub(crate) poll_wake: (Mutex<bool>, Condvar),
+    /// Read-held around every child spawn; write-held by a handover while
+    /// descriptors have close-on-exec cleared.
+    pub(crate) spawn_lock: RwLock<()>,
 }
 
 pub(crate) fn fuse_config(account: u32) -> Config {
@@ -70,7 +74,10 @@ pub(crate) fn fuse_config(account: u32) -> Config {
 }
 
 pub fn run(paths: Paths) -> Result<()> {
-    fs::create_dir_all(&paths.runtime)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&paths.runtime)?;
     fs::set_permissions(&paths.runtime, fs::Permissions::from_mode(0o700))?;
     let lock = OpenOptions::new()
         .create(true)
@@ -97,6 +104,7 @@ pub fn run(paths: Paths) -> Result<()> {
         handovers: 0,
         wake: (Mutex::new(false), Condvar::new()),
         poll_wake: (Mutex::new(false), Condvar::new()),
+        spawn_lock: RwLock::new(()),
     });
     serve(daemon, listener)
 }
@@ -115,6 +123,7 @@ fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
     thread::spawn(move || usage::poll_loop(poller));
     for stream in listener.incoming() {
         match stream {
+            Ok(s) if !same_user(&s) => log!("rejected a connection from another user"),
             Ok(s) => {
                 let d = Arc::clone(&daemon);
                 thread::spawn(move || {
@@ -140,6 +149,9 @@ impl Daemon {
             Request::Register { account, pid, cwd } => {
                 let registered = {
                     let _g = self.setup_lock.lock().unwrap();
+                    if !self.mounts.lock().unwrap().contains_key(&account) {
+                        clear_stale_mount(&self.paths.account(account).mnt);
+                    }
                     match setup::prepare(&self.paths, account)
                         .and_then(|()| self.ensure_mount(account))
                     {
@@ -156,6 +168,7 @@ impl Daemon {
                                 Err(e) => {
                                     self.conns.lock().unwrap().remove(&id);
                                     self.shared.unregister(id);
+                                    self.wake_reaper();
                                     return Err(e);
                                 }
                             }
@@ -183,6 +196,8 @@ impl Daemon {
             }
             Request::Status => proto::send(&mut writer, &Response::Status(self.status())),
             Request::Stop { force } => {
+                // Serialize with registration and handover before answering.
+                let setup = self.setup_lock.lock().unwrap();
                 let running = self.shared.total_instances();
                 if running > 0 && !force {
                     return proto::send(
@@ -195,7 +210,7 @@ impl Daemon {
                     );
                 }
                 proto::send(&mut writer, &Response::Stopping)?;
-                self.shutdown("stop requested");
+                self.shutdown_locked(setup, "stop requested");
             }
         }
     }
@@ -266,7 +281,6 @@ impl Daemon {
             return Ok(());
         }
         let ap = self.paths.account(account);
-        clear_stale_mount(&ap.mnt);
         let fs = AgyFs::new(
             account,
             self.paths.real.clone(),
@@ -305,8 +319,9 @@ impl Daemon {
         loop {
             self.wait_for_wake(wait);
             let now = Instant::now();
+            let setup = self.setup_lock.lock().unwrap();
             let mut mounts = self.mounts.lock().unwrap();
-            let mut to_unmount = Vec::new();
+            let mut idle_mounts = Vec::new();
             wait = None;
             for (account, m) in mounts.iter_mut() {
                 if self.shared.instance_count(*account) > 0 {
@@ -315,61 +330,124 @@ impl Daemon {
                 }
                 let idle = now.duration_since(*m.idle_since.get_or_insert(now));
                 if idle >= UNMOUNT_GRACE {
-                    to_unmount.push(*account);
+                    idle_mounts.push(*account);
                 } else {
-                    wait = Some(wait.map_or(UNMOUNT_GRACE - idle, |w| w.min(UNMOUNT_GRACE - idle)));
+                    let left = UNMOUNT_GRACE - idle;
+                    wait = Some(wait.map_or(left, |w| w.min(left)));
                 }
             }
-            for account in to_unmount {
-                if let Some(m) = mounts.remove(&account) {
-                    self.unmount(account, m);
-                }
-            }
-            if !mounts.is_empty() || self.shared.total_instances() > 0 {
-                empty_since = now;
-            }
+            let detached: Vec<(u32, Mount)> = idle_mounts
+                .into_iter()
+                .filter_map(|a| mounts.remove(&a).map(|m| (a, m)))
+                .collect();
             drop(mounts);
-            if !usage::accounts(&self.paths).is_empty() {
+            for (account, m) in detached {
+                self.unmount(account, m);
+            }
+            let busy = !self.mounts.lock().unwrap().is_empty()
+                || self.shared.total_instances() > 0
+                || !usage::accounts(&self.paths).is_empty();
+            if busy {
                 empty_since = now;
                 continue;
             }
             let idle = now.duration_since(empty_since);
             if idle >= EXIT_IDLE {
-                self.shutdown("idle");
+                self.shutdown_locked(setup, "idle");
             }
-            if self.shared.total_instances() == 0 {
-                let left = EXIT_IDLE - idle;
-                wait = Some(wait.map_or(left, |w| w.min(left)));
-            }
+            drop(setup);
+            let left = EXIT_IDLE - idle;
+            wait = Some(wait.map_or(left, |w| w.min(left)));
         }
     }
 
+    /// Detach an account's mount. Must be called with `setup_lock` held so a
+    /// new mount at the same path cannot appear meanwhile. If leftover
+    /// processes still use the filesystem, its session keeps serving them
+    /// until they exit instead of blocking here.
     fn unmount(&self, account: u32, mut m: Mount) {
+        let mnt = self.paths.account(account).mnt;
+        {
+            let _spawn = self.spawn_lock.read().unwrap();
+            fusermount_unmount(&mnt);
+        }
         let Some(session) = m.session.take() else {
             return;
         };
+        if !connection_ended(m.fuse_fd.as_fd(), UNMOUNT_WAIT) {
+            log!(
+                "account {account}: unmounted; still used by leftover processes, serving them until they exit"
+            );
+            std::mem::forget(session);
+            return;
+        }
         let result = if m.resumed {
-            fusermount_unmount(&self.paths.account(account).mnt);
             session.join()
         } else {
             session.umount_and_join()
         };
         match result {
             Ok(()) => log!("account {account}: unmounted"),
-            Err(e) => log!("account {account}: unmount failed: {e}"),
+            Err(e) => log!("account {account}: unmount finished with: {e}"),
         }
     }
 
-    fn shutdown(&self, reason: &str) -> ! {
-        let mut mounts = self.mounts.lock().unwrap();
-        let all: Vec<(u32, Mount)> = mounts.drain().collect();
-        for (account, m) in all {
-            self.unmount(account, m);
+    /// Exit now. Mounts are detached without waiting; exiting closes the FUSE
+    /// connections, and stale mount points are cleared on the next mount.
+    fn shutdown_locked(&self, _setup: std::sync::MutexGuard<'_, ()>, reason: &str) -> ! {
+        let mounts = self.mounts.lock().unwrap();
+        for account in mounts.keys() {
+            fusermount_unmount(&self.paths.account(*account).mnt);
         }
         let _ = fs::remove_file(self.paths.socket());
         log!("daemon exiting ({reason})");
         std::process::exit(0);
     }
+}
+
+fn same_user(s: &UnixStream) -> bool {
+    rustix::net::sockopt::socket_peercred(s).is_ok_and(|c| c.uid == rustix::process::getuid())
+}
+
+/// Wait until the kernel reports the FUSE connection behind `fd` as gone.
+fn connection_ended(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut fds = [PollFd::new(&fd, PollFlags::empty())];
+        let ended = matches!(
+            poll(
+                &mut fds,
+                Some(&rustix::fs::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0
+                })
+            ),
+            Ok(1)
+        ) && fds[0].revents().contains(PollFlags::ERR);
+        if ended {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Escape a path the way /proc/self/mountinfo does.
+fn mountinfo_escape(p: &Path) -> String {
+    let mut out = String::new();
+    for c in p.display().to_string().chars() {
+        match c {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn fusermount_unmount(mnt: &Path) {
@@ -386,7 +464,7 @@ fn fusermount_unmount(mnt: &Path) {
 fn clear_stale_mount(mnt: &Path) {
     let mounted = fs::read_to_string("/proc/self/mountinfo")
         .map(|s| {
-            let target = mnt.display().to_string();
+            let target = mountinfo_escape(mnt);
             s.lines()
                 .any(|l| l.split(' ').nth(4) == Some(target.as_str()))
         })

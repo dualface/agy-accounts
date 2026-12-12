@@ -27,18 +27,15 @@ impl Paths {
             bail!("HOME must be an absolute path");
         }
         let root = home.join(".agy-accounts");
-        let runtime_base = env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(format!(
-                    "/tmp/agy-accounts-{}",
-                    rustix::process::getuid().as_raw()
-                ))
-            });
-        let runtime = runtime_base.join("agy-accounts").join(format!(
-            "{:08x}",
-            fnv1a(root.as_os_str().as_encoded_bytes())
-        ));
+        // Without a per-user runtime dir, stay inside the private account
+        // root rather than a predictable /tmp path another user could squat.
+        let runtime = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            Some(base) => PathBuf::from(base).join("agy-accounts").join(format!(
+                "{:08x}",
+                fnv1a(root.as_os_str().as_encoded_bytes())
+            )),
+            None => root.join("run"),
+        };
         Ok(Self {
             real: home.join(".gemini/antigravity-cli"),
             real_cfg: home.join(".config/antigravity"),

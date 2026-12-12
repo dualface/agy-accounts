@@ -9,7 +9,7 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 fuser = { version = "0.19", default-features = false }
 jiff = "1.1.1"
 libc = "0.2.191"
-rustix = { version = "1", features = ["fs", "process", "net", "mount"] }
+rustix = { version = "1", features = ["fs", "process", "net", "mount", "event"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 

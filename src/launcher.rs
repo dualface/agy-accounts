@@ -5,6 +5,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::BufReader;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,11 @@ use crate::proto::{self, Request, Response};
 
 pub const ACCOUNT_ENV: &str = "AGY_ACCOUNT";
 
+/// Connect to the daemon, accepting only a peer running as this user.
 pub fn connect(paths: &Paths) -> Option<UnixStream> {
-    UnixStream::connect(paths.socket()).ok()
+    let s = UnixStream::connect(paths.socket()).ok()?;
+    let peer = rustix::net::sockopt::socket_peercred(&s).ok()?;
+    (peer.uid == rustix::process::getuid()).then_some(s)
 }
 
 pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
@@ -30,10 +34,14 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     if env::var_os(ACCOUNT_ENV).is_some() {
         bail!("daemon is not reachable and cannot be started from inside an agy-accounts session");
     }
-    fs::create_dir_all(&paths.root)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&paths.root)?;
     let log = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(paths.log())?;
     let exe = env::current_exe().context("locate own executable")?;
     let mut cmd = Command::new(exe);
@@ -171,7 +179,12 @@ fn register(paths: &Paths, account: u32, cwd: &Path) -> Result<Registration> {
             }
             match proto::recv::<_, Response>(&mut reader) {
                 Ok(Some(Response::Ready { mountpoint })) => {
-                    Ok(Some((writer, reader, PathBuf::from(mountpoint))))
+                    // Never bind a path the daemon names; use the known one.
+                    let expected = paths.account(account).mnt;
+                    if Path::new(&mountpoint) != expected {
+                        bail!("daemon returned unexpected mountpoint {mountpoint}");
+                    }
+                    Ok(Some((writer, reader, expected)))
                 }
                 Ok(Some(Response::Error { message })) => bail!("daemon: {message}"),
                 Ok(Some(other)) => bail!("unexpected daemon reply: {other:?}"),

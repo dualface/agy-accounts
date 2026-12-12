@@ -130,12 +130,14 @@ fn first_error_line(s: &str) -> String {
         .to_string()
 }
 
-fn run_usage(paths: &Paths, account: u32) -> Result<Vec<Group>> {
+fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
+    let paths = &d.paths;
     let exe = crate::handover::current_exe_path();
     let dir = paths.account(account).dir;
     let poll_log = dir.join(POLL_LOG);
     let _ = fs::remove_file(&poll_log);
-    let mut child = Command::new(exe)
+    let mut child = Command::new(exe);
+    child
         .arg("run")
         .arg(account.to_string())
         .arg("--")
@@ -145,9 +147,11 @@ fn run_usage(paths: &Paths, account: u32) -> Result<Vec<Group>> {
         .current_dir(&paths.home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("start usage poll")?;
+        .stderr(Stdio::piped());
+    let mut child = {
+        let _spawn = d.spawn_lock.read().unwrap();
+        child.spawn().context("start usage poll")?
+    };
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let out_reader = thread::spawn(move || {
@@ -315,7 +319,8 @@ pub fn poll_loop(d: Arc<Daemon>) {
         }
         let now = Timestamp::now().as_second();
         let last = last_round_start(&d.paths, &accounts);
-        if let Next::Wait(secs) = next_round(now, last, || agy_running(&d.paths)) {
+        let active = || d.shared.total_instances() > 0 || agy_running(&d.paths);
+        if let Next::Wait(secs) = next_round(now, last, active) {
             d.wait_poll_wake(Duration::from_secs(secs as u64));
             continue;
         }
@@ -323,7 +328,7 @@ pub fn poll_loop(d: Arc<Daemon>) {
             if i > 0 {
                 thread::sleep(GAP);
             }
-            let result = run_usage(&d.paths, *account);
+            let result = run_usage(&d, *account);
             if let Err(e) = &result {
                 log!("account {account}: usage poll failed: {e:#}");
             }
