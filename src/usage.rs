@@ -1,8 +1,9 @@
 //! Periodic quota polling (`agy usage --json`) for every logged-in account,
 //! plus the `agy-accounts usage` report.
 //!
-//! The daemon polls one account at a time, `GAP` apart, starting a new round
-//! every `ROUND`. Each account keeps its latest result in `usage.json` (with
+//! The daemon polls one account at a time, `GAP` apart. A new round starts
+//! `ACTIVE_ROUND` after the previous one while any agy process is running,
+//! and `IDLE_ROUND` after it otherwise. Each account keeps its latest result in `usage.json` (with
 //! the last successful data even when the latest poll failed) and every poll
 //! in `usage-history.jsonl`, trimmed to `HISTORY_KEEP`.
 
@@ -24,7 +25,9 @@ use crate::daemon::Daemon;
 use crate::log;
 use crate::paths::Paths;
 
-const ROUND: Duration = Duration::from_secs(300);
+const ACTIVE_ROUND: i64 = 300;
+const IDLE_ROUND: i64 = 900;
+const NO_ACCOUNTS_RECHECK: Duration = Duration::from_secs(900);
 const GAP: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(90);
 const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
@@ -256,19 +259,65 @@ fn last_round_start(paths: &Paths, accounts: &[u32]) -> Option<i64> {
 }
 
 /// Daemon thread: poll every logged-in account, one at a time.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Poll,
+    Wait(i64),
+}
+
+/// Decide whether a round is due. `active` is only consulted once the short
+/// interval has passed, so the process scan runs at most once per wake-up.
+fn next_round(now: i64, last_start: Option<i64>, active: impl FnOnce() -> bool) -> Next {
+    let Some(start) = last_start else {
+        return Next::Poll;
+    };
+    if now < start + ACTIVE_ROUND {
+        return Next::Wait(start + ACTIVE_ROUND - now);
+    }
+    if now < start + IDLE_ROUND && !active() {
+        return Next::Wait(start + IDLE_ROUND - now);
+    }
+    Next::Poll
+}
+
+/// True when any process runs the agy binary.
+fn agy_running(paths: &Paths) -> bool {
+    let Ok(agy) = crate::launcher::agy_binary(paths) else {
+        return false;
+    };
+    let agy = fs::canonicalize(&agy).unwrap_or(agy);
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                return false;
+            };
+            fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+                use std::os::unix::ffi::OsStrExt;
+                let b = exe.as_os_str().as_bytes();
+                Path::new(std::ffi::OsStr::from_bytes(
+                    b.strip_suffix(b" (deleted)").unwrap_or(b),
+                )) == agy
+            })
+        })
+}
+
+/// Daemon thread: poll every logged-in account, one at a time.
 pub fn poll_loop(d: Arc<Daemon>) {
     loop {
+        d.clear_poll_wake();
         let accounts = accounts(&d.paths);
         if accounts.is_empty() {
-            thread::sleep(ROUND);
+            d.wait_poll_wake(NO_ACCOUNTS_RECHECK);
             continue;
         }
-        if let Some(start) = last_round_start(&d.paths, &accounts) {
-            let due = start + ROUND.as_secs() as i64 - Timestamp::now().as_second();
-            if due > 0 {
-                thread::sleep(Duration::from_secs(due as u64));
-                continue;
-            }
+        let now = Timestamp::now().as_second();
+        let last = last_round_start(&d.paths, &accounts);
+        if let Next::Wait(secs) = next_round(now, last, || agy_running(&d.paths)) {
+            d.wait_poll_wake(Duration::from_secs(secs as u64));
+            continue;
         }
         for (i, account) in accounts.iter().enumerate() {
             if i > 0 {
@@ -457,6 +506,40 @@ mod tests {
         assert!(out.contains("agy-1"));
         assert!(out.contains("17%"));
         assert!(out.contains("agy-2: last poll failed"));
+    }
+
+    #[test]
+    fn schedules_short_round_only_while_agy_runs() {
+        assert_eq!(next_round(1000, None, || false), Next::Poll);
+        assert_eq!(
+            next_round(1100, Some(1000), || panic!("not consulted")),
+            Next::Wait(200)
+        );
+        assert_eq!(next_round(1300, Some(1000), || true), Next::Poll);
+        assert_eq!(next_round(1300, Some(1000), || false), Next::Wait(600));
+        assert_eq!(next_round(1900, Some(1000), || false), Next::Poll);
+    }
+
+    #[test]
+    fn detects_running_agy_binary() {
+        let dir = std::env::temp_dir().join(format!("agy-accounts-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("agy");
+        fs::copy(fs::canonicalize("/usr/bin/python3").unwrap(), &fake).unwrap();
+        unsafe { std::env::set_var("AGY_BIN", &fake) };
+        let paths = Paths::from_env().unwrap();
+        assert!(!agy_running(&paths));
+        let mut child = Command::new(&fake)
+            .args(["-c", "import time; time.sleep(30)"])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(agy_running(&paths));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!agy_running(&paths));
+        unsafe { std::env::remove_var("AGY_BIN") };
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

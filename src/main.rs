@@ -133,8 +133,9 @@ enum Cmd {
     /// Show the latest recorded quota usage of every account.
     #[command(
         long_about = "Show the latest quota usage recorded for every logged-in account.\n\n\
-            The daemon polls `agy usage --json` for each account every 5 minutes,\n\
-            30 seconds apart, and keeps the results in ~/.agy-accounts/<N>/usage.json\n\
+            The daemon polls `agy usage --json` for each account, 30 seconds apart,\n\
+            every 5 minutes while any agy process runs and every 15 minutes\n\
+            otherwise, and keeps the results in ~/.agy-accounts/<N>/usage.json\n\
             (history in usage-history.jsonl, 7 days). This command reads those\n\
             records and starts the daemon if it is not running.",
         after_help = USAGE_EXAMPLES

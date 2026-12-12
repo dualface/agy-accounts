@@ -70,7 +70,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn agy_binary(paths: &Paths) -> Result<PathBuf> {
+pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
     if let Some(p) = env::var_os("AGY_BIN") {
         return Ok(PathBuf::from(p));
     }

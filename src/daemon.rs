@@ -54,6 +54,7 @@ pub(crate) struct Daemon {
     pub(crate) lock_fd: OwnedFd,
     pub(crate) handovers: u32,
     pub(crate) wake: (Mutex<bool>, Condvar),
+    pub(crate) poll_wake: (Mutex<bool>, Condvar),
 }
 
 pub(crate) fn fuse_config(account: u32) -> Config {
@@ -95,6 +96,7 @@ pub fn run(paths: Paths) -> Result<()> {
         lock_fd: OwnedFd::from(lock),
         handovers: 0,
         wake: (Mutex::new(false), Condvar::new()),
+        poll_wake: (Mutex::new(false), Condvar::new()),
     });
     serve(daemon, listener)
 }
@@ -173,6 +175,7 @@ impl Daemon {
                     }
                 };
                 log!("account {account}: instance {id} started (pid {pid}, cwd {cwd})");
+                self.wake_poller();
                 let mut sink = Vec::new();
                 let _ = reader.read_to_end(&mut sink);
                 self.instance_gone(id);
@@ -202,6 +205,21 @@ impl Daemon {
         self.shared.unregister(id);
         log!("instance {id} exited");
         self.wake_reaper();
+    }
+
+    pub(crate) fn clear_poll_wake(&self) {
+        *self.poll_wake.0.lock().unwrap() = false;
+    }
+
+    /// Sleep until an instance registers or `timeout` passes.
+    pub(crate) fn wait_poll_wake(&self, timeout: Duration) {
+        let guard = self.poll_wake.0.lock().unwrap();
+        let _ = self.poll_wake.1.wait_timeout_while(guard, timeout, |w| !*w);
+    }
+
+    fn wake_poller(&self) {
+        *self.poll_wake.0.lock().unwrap() = true;
+        self.poll_wake.1.notify_one();
     }
 
     fn wake_reaper(&self) {

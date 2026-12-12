@@ -452,6 +452,7 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         lock_fd,
         handovers: snap.handovers,
         wake: (Mutex::new(false), std::sync::Condvar::new()),
+        poll_wake: (Mutex::new(false), std::sync::Condvar::new()),
     });
     for fd in &resend {
         notify_resend(fd.as_fd());
