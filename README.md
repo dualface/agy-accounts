@@ -109,6 +109,7 @@ agy-accounts link --count 5     # 建立 agy-1 .. agy-5
 - 只统计已经登录过的账号。
 - 某个账号最近一次查询失败时，表格下方会写明原因，同时保留上一次成功的数据。
 - 加 `--json` 输出 JSON，方便脚本使用。
+- 用 `agy-accounts alias <N> <名称>` 给账号起别名后，ACCOUNT 列显示为 `名称 (agy-N)`，更容易辨认。
 
 ## 常用命令
 
@@ -117,6 +118,7 @@ agy-accounts link --count 5     # 建立 agy-1 .. agy-5
 | `agy-N [agy 参数]`                                   | 以账号 N 运行 agy                                            |
 | `agy-accounts run <N> [-- agy 参数]`                 | 同上，不用软链接时使用                                       |
 | `agy-accounts usage [--json]`                        | 查看所有账号的剩余额度                                       |
+| `agy-accounts alias [N] [名称] [--clear] [--json]`   | 设置、查看或清除账号别名；不带参数时列出全部别名            |
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |
 | `agy-accounts stop [--force] [--json]`               | 停止后台服务；有 agy 在运行时需要加 `--force`                |
 | `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 命令，默认 3 个，默认放在 `~/.local/bin` |

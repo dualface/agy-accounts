@@ -7,6 +7,7 @@
 //! the last successful data even when the latest poll failed) and every poll
 //! in `usage-history.jsonl`, trimmed to `HISTORY_KEEP`.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -21,6 +22,7 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::alias;
 use crate::daemon::Daemon;
 use crate::log;
 use crate::paths::Paths;
@@ -376,7 +378,7 @@ fn until(ts: &str) -> String {
     }
 }
 
-pub fn render(records: &[(u32, Option<Record>)]) -> String {
+pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>) -> String {
     let mut rows: Vec<[String; 6]> = vec![[
         "ACCOUNT".into(),
         "GROUP".into(),
@@ -387,7 +389,7 @@ pub fn render(records: &[(u32, Option<Record>)]) -> String {
     ]];
     let mut notes = Vec::new();
     for (account, rec) in records {
-        let name = format!("agy-{account}");
+        let name = alias::display(*account, aliases.get(account).map(String::as_str));
         let Some(rec) = rec else {
             rows.push([
                 name,
@@ -406,7 +408,7 @@ pub fn render(records: &[(u32, Option<Record>)]) -> String {
             .unwrap_or_else(|| "never".into());
         if !rec.ok {
             notes.push(format!(
-                "agy-{account}: last poll failed {}: {}",
+                "{name}: last poll failed {}: {}",
                 ago(&rec.polled_at),
                 rec.error.as_deref().unwrap_or("unknown error")
             ));
@@ -506,11 +508,14 @@ mod tests {
             last_success_at: None,
             groups: parse_usage(SAMPLE).unwrap(),
         };
-        let out = render(&[(1, None), (2, Some(rec))]);
+        let out = render(
+            &[(1, None), (2, Some(rec))],
+            &HashMap::from([(2, "work".to_string())]),
+        );
         assert!(out.lines().next().unwrap().starts_with("ACCOUNT"));
         assert!(out.contains("agy-1"));
         assert!(out.contains("17%"));
-        assert!(out.contains("agy-2: last poll failed"));
+        assert!(out.contains("work (agy-2): last poll failed"));
     }
 
     #[test]

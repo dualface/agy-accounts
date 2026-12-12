@@ -1,3 +1,4 @@
+mod alias;
 mod daemon;
 mod fs;
 mod handover;
@@ -73,6 +74,13 @@ Examples:
   agy-accounts usage
   agy-accounts usage --json";
 
+const ALIAS_EXAMPLES: &str = "\\
+Examples:
+  agy-accounts alias 1 work       # usage shows: work (agy-1)
+  agy-accounts alias 1            # print the alias of account 1
+  agy-accounts alias 1 --clear
+  agy-accounts alias --json       # list all aliases";
+
 const LINK_EXAMPLES: &str = "\
 Examples:
   agy-accounts link
@@ -145,6 +153,28 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Set, show or clear an account's alias.
+    #[command(
+        long_about = "Give an account a readable alias, shown by `usage` and `status`.\n\n\
+            With NAME, sets the alias; with --clear, removes it; with only ACCOUNT,\n\
+            prints it; with neither, lists every alias. Aliases are at most 32\n\
+            characters, unique, and stored in ~/.agy-accounts/<N>/alias.",
+        after_help = ALIAS_EXAMPLES
+    )]
+    Alias {
+        /// Account number (1, 2, ...).
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        account: Option<u32>,
+        /// New alias.
+        #[arg(conflicts_with = "clear", requires = "account")]
+        name: Option<String>,
+        /// Remove the alias.
+        #[arg(long, requires = "account")]
+        clear: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Create agy-1..agy-N symlinks to this executable.
     #[command(
         long_about = "Create symlinks agy-1 .. agy-COUNT pointing at this executable,\n\
@@ -196,6 +226,12 @@ fn real_main() -> Result<i32> {
         Cmd::Status { json } => status(&paths, json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
+        Cmd::Alias {
+            account,
+            name,
+            clear,
+            json,
+        } => alias_cmd(&paths, account, name, clear, json),
         Cmd::Usage { json } => show_usage(&paths, json),
         Cmd::Daemon {
             handover_version: true,
@@ -255,11 +291,12 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
     if r.accounts.is_empty() {
         println!("no accounts mounted");
     }
+    let aliases = alias::load_all(paths);
     for a in &r.accounts {
         let state = if a.mounted { "mounted" } else { "not mounted" };
         println!(
             "account {}: {state}, {} instance(s)",
-            a.account,
+            alias::display(a.account, aliases.get(&a.account).map(String::as_str)),
             a.instances.len()
         );
         for i in &a.instances {
@@ -329,10 +366,11 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
         .iter()
         .map(|a| (*a, usage::load(paths, *a)))
         .collect();
+    let aliases = alias::load_all(paths);
     if as_json {
         let list: Vec<serde_json::Value> = records
             .iter()
-            .map(|(a, r)| json!({ "account": a, "usage": r }))
+            .map(|(a, r)| json!({ "account": a, "alias": aliases.get(a), "usage": r }))
             .collect();
         let v = json!({ "daemon_running": daemon_started, "accounts": list });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -342,12 +380,67 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
         println!("no logged-in accounts; run agy-<N> and sign in first");
         return Ok(0);
     }
-    print!("{}", usage::render(&records));
+    print!("{}", usage::render(&records, &aliases));
     if records.iter().all(|(_, r)| r.is_none()) {
         println!("no usage recorded yet; the daemon polls every 5 to 15 minutes");
     }
     if !daemon_started {
         eprintln!("agy-accounts: daemon is not running; usage will not refresh");
+    }
+    Ok(0)
+}
+
+fn alias_cmd(
+    paths: &Paths,
+    account: Option<u32>,
+    name: Option<String>,
+    clear: bool,
+    as_json: bool,
+) -> Result<i32> {
+    let Some(account) = account else {
+        let mut all: Vec<(u32, String)> = alias::load_all(paths).into_iter().collect();
+        all.sort_unstable();
+        if as_json {
+            let list: Vec<_> = all
+                .iter()
+                .map(|(n, a)| json!({ "account": n, "alias": a }))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        } else if all.is_empty() {
+            println!("no aliases set; use: agy-accounts alias <N> <NAME>");
+        } else {
+            for (n, a) in all {
+                println!("agy-{n}\t{a}");
+            }
+        }
+        return Ok(0);
+    };
+    let (value, message) = if let Some(name) = name {
+        let a = alias::set(paths, account, &name)?;
+        let m = format!("agy-{account} alias set to {a:?}");
+        (Some(a), m)
+    } else if clear {
+        let had = alias::clear(paths, account)?;
+        let m = if had {
+            format!("agy-{account} alias cleared")
+        } else {
+            format!("agy-{account} has no alias")
+        };
+        (None, m)
+    } else {
+        let a = alias::load(paths, account);
+        let m = a
+            .clone()
+            .unwrap_or_else(|| format!("agy-{account} has no alias"));
+        (a, m)
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "account": account, "alias": value }))?
+        );
+    } else {
+        println!("{message}");
     }
     Ok(0)
 }
