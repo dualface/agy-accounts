@@ -16,7 +16,7 @@ agy-accounts status       # 查看守护进程、已挂载账号和运行中的�
 依赖：Linux、`bwrap`（bubblewrap）、`fusermount3`（fuse3）、本机已安装的 `agy`。
 
 ```bash
-cargo install --path . --locked
+cargo install --path . --locked --root ~/.local   # 安装到 ~/.local/bin
 agy-accounts link            # 在 ~/.local/bin 建立 agy-1..agy-3 软链接
 agy-accounts link --count 5  # 需要更多账号时
 ```
