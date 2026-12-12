@@ -7,6 +7,7 @@ agy-1                     # 以账号 1 运行 agy
 agy-2 -c                  # 以账号 2 运行，参数原样传给 agy
 agy-3 -p "summarize"      # 以账号 3 运行一次
 agy-accounts status       # 查看守护进程、已挂载账号和运行中的实例
+agy-accounts usage        # 查看所有账号的额度用量（--json 输出原始结构）
 ```
 
 每个 `agy-N` 都会以 `agy --dangerously-skip-permissions` 启动，并把当前目录及其所在 git 仓库的根目录作为本次会话的信任目录传给 agy，所以不会弹出信任确认。
@@ -59,11 +60,23 @@ agy 写入时，无论是直接写，还是先写临时文件再 rename：
 
 写入的内容如果不是合法的 JSON 对象，不会合并进共享文件，而是另存为 `~/.agy-accounts/N/store/<文件名>.rejected`，并记入日志。
 
+### 额度用量记录
+
+守护进程每 5 分钟轮询一次所有已登录账号的 `agy usage --json`，账号之间间隔 30 秒，单次最多等待 90 秒。轮询以对应账号的身份运行，agy 的日志写到 `~/.agy-accounts/N/usage-poll.log`，不会在共享日志目录里产生新文件。
+
+| 文件 | 内容 |
+|---|---|
+| `~/.agy-accounts/N/usage.json` | 最近一次结果；查询失败时保留最近一次成功的数据和失败原因 |
+| `~/.agy-accounts/N/usage-history.jsonl` | 每次查询一行，保留最近 7 天 |
+
+`agy-accounts usage` 读取这些记录，按账号列出各模型组每个时间窗口的剩余比例、重置时间（本地时区）和更新时间；最近一次查询失败时在表格下方注明原因。守护进程没在运行时，这个命令会顺便启动它。
+
 ### 生命周期
 
 - `agy-N` 运行期间，与守护进程的连接一直保持；连接断开（包括崩溃）即视为实例退出。
 - 账号的最后一个实例退出 5 秒后，卸载它的 FUSE。
-- 所有实例都退出 30 秒后，守护进程自动退出。下次运行 `agy-N` 时会自动启动。
+- 只要有已登录的账号，守护进程就常驻，用于轮询额度；没有已登录账号时，所有实例退出 30 秒后自动退出。
+- 守护进程由 `agy-N` 或 `agy-accounts usage` 自动启动；重启机器后，运行其中任一命令即恢复轮询。
 - 守护进程完全由事件驱动：实例退出时被唤醒，只在等待上面两个延迟时计时，平时没有定时检查。
 - 不依赖 systemd。日志写在 `~/.agy-accounts/daemon.log`。
 
@@ -84,6 +97,7 @@ agy 写入时，无论是直接写，还是先写临时文件再 rename：
 |---|---|
 | `agy-accounts run <N> [-- agy 参数]` | 以账号 N 运行 agy，效果等同 `agy-N` |
 | `agy-accounts status [--json]` | 查看守护进程、已挂载账号和实例 |
+| `agy-accounts usage [--json]` | 查看所有账号最近记录的额度用量 |
 | `agy-accounts stop [--force] [--json]` | 卸载所有账号并停止守护进程；有实例在运行时需要 `--force` |
 | `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 软链接 |
 

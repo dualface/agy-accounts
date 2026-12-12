@@ -1,0 +1,466 @@
+//! Periodic quota polling (`agy usage --json`) for every logged-in account,
+//! plus the `agy-accounts usage` report.
+//!
+//! The daemon polls one account at a time, `GAP` apart, starting a new round
+//! every `ROUND`. Each account keeps its latest result in `usage.json` (with
+//! the last successful data even when the latest poll failed) and every poll
+//! in `usage-history.jsonl`, trimmed to `HISTORY_KEEP`.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::daemon::Daemon;
+use crate::log;
+use crate::paths::Paths;
+
+const ROUND: Duration = Duration::from_secs(300);
+const GAP: Duration = Duration::from_secs(30);
+const POLL_TIMEOUT: Duration = Duration::from_secs(90);
+const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
+const LATEST: &str = "usage.json";
+const HISTORY: &str = "usage-history.jsonl";
+const POLL_LOG: &str = "usage-poll.log";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Bucket {
+    pub id: String,
+    pub name: String,
+    pub window: String,
+    pub remaining_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub buckets: Vec<Bucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub account: u32,
+    pub polled_at: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<Group>,
+}
+
+/// Accounts that have logged in at least once.
+pub fn accounts(paths: &Paths) -> Vec<u32> {
+    let mut v: Vec<u32> = fs::read_dir(&paths.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|n| {
+            *n > 0
+                && paths
+                    .account(*n)
+                    .store
+                    .join("antigravity-oauth-token")
+                    .is_file()
+        })
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+pub fn parse_usage(stdout: &str) -> Result<Vec<Group>> {
+    let v: Value = serde_json::from_str(stdout.trim()).context("usage output is not JSON")?;
+    if v["status"] != "SUCCESS" {
+        let msg = v["error"]
+            .as_str()
+            .or(v["response"].as_str())
+            .unwrap_or("usage failed");
+        bail!("{}", msg.trim());
+    }
+    let groups = v["command"]["data"]["groups"]
+        .as_array()
+        .context("usage output has no groups")?;
+    groups
+        .iter()
+        .map(|g| -> Result<Group> {
+            Ok(Group {
+                name: g["name"].as_str().unwrap_or_default().to_string(),
+                buckets: g["buckets"]
+                    .as_array()
+                    .context("group has no buckets")?
+                    .iter()
+                    .map(|b| Bucket {
+                        id: b["id"].as_str().unwrap_or_default().to_string(),
+                        name: b["name"].as_str().unwrap_or_default().to_string(),
+                        window: b["window"].as_str().unwrap_or_default().to_string(),
+                        remaining_fraction: b["remaining_fraction"].as_f64().unwrap_or(0.0),
+                        reset_time: b["reset_time"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+fn first_error_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no output")
+        .trim_start_matches("Error: ")
+        .to_string()
+}
+
+fn run_usage(paths: &Paths, account: u32) -> Result<Vec<Group>> {
+    let exe = crate::handover::current_exe_path();
+    let dir = paths.account(account).dir;
+    let poll_log = dir.join(POLL_LOG);
+    let _ = fs::remove_file(&poll_log);
+    let mut child = Command::new(exe)
+        .arg("run")
+        .arg(account.to_string())
+        .arg("--")
+        .arg("--log-file")
+        .arg(&poll_log)
+        .args(["usage", "--json"])
+        .current_dir(&paths.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start usage poll")?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_reader = thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err_reader = thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("usage poll timed out after {}s", POLL_TIMEOUT.as_secs());
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    let out = out_reader.join().unwrap_or_default();
+    let err = err_reader.join().unwrap_or_default();
+    match parse_usage(&out) {
+        Ok(g) => Ok(g),
+        Err(e) if status.success() => Err(e),
+        Err(_) => Err(anyhow!(first_error_line(if out.trim().is_empty() {
+            &err
+        } else {
+            &out
+        }))),
+    }
+}
+
+pub fn load(paths: &Paths, account: u32) -> Option<Record> {
+    let bytes = fs::read(paths.account(account).dir.join(LATEST)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn record(paths: &Paths, account: u32, result: Result<Vec<Group>>) -> Result<()> {
+    let now = Timestamp::now().to_string();
+    let prev = load(paths, account);
+    let rec = match result {
+        Ok(groups) => Record {
+            account,
+            polled_at: now.clone(),
+            ok: true,
+            error: None,
+            last_success_at: Some(now),
+            groups,
+        },
+        Err(e) => Record {
+            account,
+            polled_at: now,
+            ok: false,
+            error: Some(format!("{e:#}")),
+            last_success_at: prev.as_ref().and_then(|p| p.last_success_at.clone()),
+            groups: prev.map(|p| p.groups).unwrap_or_default(),
+        },
+    };
+    let dir = paths.account(account).dir;
+    crate::shared::write_atomic(&dir.join(LATEST), &serde_json::to_vec_pretty(&rec)?)?;
+    let mut line = serde_json::to_vec(&rec)?;
+    if !rec.ok {
+        line = serde_json::to_vec(&Record {
+            groups: Vec::new(),
+            ..rec
+        })?;
+    }
+    line.push(b'\n');
+    let history = dir.join(HISTORY);
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&history)?
+        .write_all(&line)?;
+    trim_history(&history)
+}
+
+fn trim_history(path: &Path) -> Result<()> {
+    let text = fs::read_to_string(path)?;
+    let cutoff = Timestamp::now().as_second() - HISTORY_KEEP_SECS;
+    let keep_from = text
+        .lines()
+        .position(|l| {
+            serde_json::from_str::<Record>(l)
+                .ok()
+                .and_then(|r| r.polled_at.parse::<Timestamp>().ok())
+                .is_some_and(|t| t.as_second() >= cutoff)
+        })
+        .unwrap_or(0);
+    if keep_from > 0 {
+        let rest: Vec<&str> = text.lines().skip(keep_from).collect();
+        crate::shared::write_atomic(path, format!("{}\n", rest.join("\n")).as_bytes())?;
+    }
+    Ok(())
+}
+
+fn last_round_start(paths: &Paths, accounts: &[u32]) -> Option<i64> {
+    accounts
+        .iter()
+        .filter_map(|a| load(paths, *a)?.polled_at.parse::<Timestamp>().ok())
+        .map(|t| t.as_second())
+        .max()
+        .map(|newest| newest - (accounts.len().saturating_sub(1) as i64) * GAP.as_secs() as i64)
+}
+
+/// Daemon thread: poll every logged-in account, one at a time.
+pub fn poll_loop(d: Arc<Daemon>) {
+    loop {
+        let accounts = accounts(&d.paths);
+        if accounts.is_empty() {
+            thread::sleep(ROUND);
+            continue;
+        }
+        if let Some(start) = last_round_start(&d.paths, &accounts) {
+            let due = start + ROUND.as_secs() as i64 - Timestamp::now().as_second();
+            if due > 0 {
+                thread::sleep(Duration::from_secs(due as u64));
+                continue;
+            }
+        }
+        for (i, account) in accounts.iter().enumerate() {
+            if i > 0 {
+                thread::sleep(GAP);
+            }
+            let result = run_usage(&d.paths, *account);
+            if let Err(e) = &result {
+                log!("account {account}: usage poll failed: {e:#}");
+            }
+            if let Err(e) = record(&d.paths, *account, result) {
+                log!("account {account}: cannot record usage: {e:#}");
+            }
+        }
+    }
+}
+
+fn local(ts: &str) -> Option<jiff::ZonedDateTime> {
+    Some(
+        ts.parse::<Timestamp>()
+            .ok()?
+            .to_zoned_datetime(TimeZone::system()),
+    )
+}
+
+fn ago(ts: &str) -> String {
+    let Ok(t) = ts.parse::<Timestamp>() else {
+        return "-".into();
+    };
+    let s = (Timestamp::now().as_second() - t.as_second()).max(0);
+    match s {
+        0..60 => format!("{s}s ago"),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h{}m ago", s / 3600, s % 3600 / 60),
+        _ => format!("{}d{}h ago", s / 86400, s % 86400 / 3600),
+    }
+}
+
+fn until(ts: &str) -> String {
+    let Ok(t) = ts.parse::<Timestamp>() else {
+        return String::new();
+    };
+    let s = (t.as_second() - Timestamp::now().as_second()).max(0);
+    let rel = match s {
+        0..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h{}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d{}h", s / 86400, s % 86400 / 3600),
+    };
+    match local(ts) {
+        Some(z) => format!("{} (in {rel})", z.strftime("%m-%d %H:%M")),
+        None => format!("in {rel}"),
+    }
+}
+
+pub fn render(records: &[(u32, Option<Record>)]) -> String {
+    let mut rows: Vec<[String; 6]> = vec![[
+        "ACCOUNT".into(),
+        "GROUP".into(),
+        "WINDOW".into(),
+        "REMAINING".into(),
+        "RESETS".into(),
+        "UPDATED".into(),
+    ]];
+    let mut notes = Vec::new();
+    for (account, rec) in records {
+        let name = format!("agy-{account}");
+        let Some(rec) = rec else {
+            rows.push([
+                name,
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "never".into(),
+            ]);
+            continue;
+        };
+        let updated = rec
+            .last_success_at
+            .as_deref()
+            .map(ago)
+            .unwrap_or_else(|| "never".into());
+        if !rec.ok {
+            notes.push(format!(
+                "agy-{account}: last poll failed {}: {}",
+                ago(&rec.polled_at),
+                rec.error.as_deref().unwrap_or("unknown error")
+            ));
+        }
+        if rec.groups.is_empty() {
+            rows.push([
+                name,
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                updated,
+            ]);
+            continue;
+        }
+        let mut first = true;
+        for g in &rec.groups {
+            for b in &g.buckets {
+                rows.push([
+                    if first { name.clone() } else { String::new() },
+                    g.name.clone(),
+                    b.window.clone(),
+                    format!("{:.0}%", b.remaining_fraction * 100.0),
+                    b.reset_time.as_deref().map(until).unwrap_or_default(),
+                    if first {
+                        updated.clone()
+                    } else {
+                        String::new()
+                    },
+                ]);
+                first = false;
+            }
+        }
+    }
+    let widths: Vec<usize> = (0..6)
+        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for r in &rows {
+        let line: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(c, v)| {
+                if c == 3 {
+                    format!("{v:>w$}", w = widths[c])
+                } else {
+                    format!("{v:<w$}", w = widths[c])
+                }
+            })
+            .collect();
+        out.push_str(line.join("  ").trim_end());
+        out.push('\n');
+    }
+    for n in notes {
+        out.push_str(&n);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{"status":"SUCCESS","response":"x","command":{"name":"usage","data":{"groups":[
+        {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.168,"reset_time":"2026-12-17T01:18:18Z"},
+            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8}]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}"#;
+
+    #[test]
+    fn parses_groups_and_buckets() {
+        let g = parse_usage(SAMPLE).unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].buckets[0].window, "weekly");
+        assert!((g[0].buckets[0].remaining_fraction - 0.168).abs() < 1e-9);
+        assert_eq!(g[0].buckets[1].reset_time, None);
+        assert_eq!(g[1].buckets[0].remaining_fraction, 1.0);
+    }
+
+    #[test]
+    fn failed_status_is_an_error() {
+        let err =
+            parse_usage(r#"{"status":"ERROR","error":"timed out waiting for authentication"}"#)
+                .unwrap_err();
+        assert_eq!(err.to_string(), "timed out waiting for authentication");
+    }
+
+    #[test]
+    fn render_marks_failures_and_missing_accounts() {
+        let rec = Record {
+            account: 2,
+            polled_at: Timestamp::now().to_string(),
+            ok: false,
+            error: Some("boom".into()),
+            last_success_at: None,
+            groups: parse_usage(SAMPLE).unwrap(),
+        };
+        let out = render(&[(1, None), (2, Some(rec))]);
+        assert!(out.lines().next().unwrap().starts_with("ACCOUNT"));
+        assert!(out.contains("agy-1"));
+        assert!(out.contains("17%"));
+        assert!(out.contains("agy-2: last poll failed"));
+    }
+
+    #[test]
+    fn first_error_line_strips_prefix() {
+        assert_eq!(first_error_line("\nError: timed out\nmore"), "timed out");
+    }
+}

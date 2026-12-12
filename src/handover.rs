@@ -101,14 +101,21 @@ struct ExeWatch {
     rejected: Option<Ident>,
 }
 
+/// Path of the running executable, without the " (deleted)" marker the
+/// kernel appends once the file has been replaced.
+pub fn current_exe_path() -> PathBuf {
+    let raw = fs::read_link("/proc/self/exe").unwrap_or_default();
+    let s = raw.as_os_str().as_bytes();
+    PathBuf::from(std::ffi::OsString::from_vec(
+        s.strip_suffix(b" (deleted)").unwrap_or(s).to_vec(),
+    ))
+}
+
 impl ExeWatch {
     fn new() -> Self {
-        let raw = fs::read_link("/proc/self/exe").unwrap_or_default();
-        let s = raw.as_os_str().as_bytes();
-        let deleted = s.ends_with(b" (deleted)");
-        let path = PathBuf::from(std::ffi::OsString::from_vec(
-            s.strip_suffix(b" (deleted)").unwrap_or(s).to_vec(),
-        ));
+        let deleted = fs::read_link("/proc/self/exe")
+            .is_ok_and(|p| p.as_os_str().as_bytes().ends_with(b" (deleted)"));
+        let path = current_exe_path();
         let current = if deleted { None } else { ident(&path) };
         Self {
             path,

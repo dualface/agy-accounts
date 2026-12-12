@@ -7,6 +7,7 @@ mod paths;
 mod proto;
 mod setup;
 mod shared;
+mod usage;
 
 use std::env;
 use std::ffi::OsString;
@@ -67,6 +68,11 @@ Examples:
   agy-accounts stop
   agy-accounts stop --force --json";
 
+const USAGE_EXAMPLES: &str = "\
+Examples:
+  agy-accounts usage
+  agy-accounts usage --json";
+
 const LINK_EXAMPLES: &str = "\
 Examples:
   agy-accounts link
@@ -124,6 +130,20 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show the latest recorded quota usage of every account.
+    #[command(
+        long_about = "Show the latest quota usage recorded for every logged-in account.\n\n\
+            The daemon polls `agy usage --json` for each account every 5 minutes,\n\
+            30 seconds apart, and keeps the results in ~/.agy-accounts/<N>/usage.json\n\
+            (history in usage-history.jsonl, 7 days). This command reads those\n\
+            records and starts the daemon if it is not running.",
+        after_help = USAGE_EXAMPLES
+    )]
+    Usage {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Create agy-1..agy-N symlinks to this executable.
     #[command(
         long_about = "Create symlinks agy-1 .. agy-COUNT pointing at this executable,\n\
@@ -175,6 +195,7 @@ fn real_main() -> Result<i32> {
         Cmd::Status { json } => status(&paths, json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
+        Cmd::Usage { json } => show_usage(&paths, json),
         Cmd::Daemon {
             handover_version: true,
             ..
@@ -289,6 +310,43 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
         for l in &links {
             println!("{l} -> {}", exe.display());
         }
+    }
+    Ok(0)
+}
+
+fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
+    let daemon_started =
+        launcher::connect(paths).is_some() || launcher::connect_or_spawn(paths).is_ok();
+    let mut accounts = usage::accounts(paths);
+    for n in 1..=64 {
+        if !accounts.contains(&n) && usage::load(paths, n).is_some() {
+            accounts.push(n);
+        }
+    }
+    accounts.sort_unstable();
+    let records: Vec<(u32, Option<usage::Record>)> = accounts
+        .iter()
+        .map(|a| (*a, usage::load(paths, *a)))
+        .collect();
+    if as_json {
+        let list: Vec<serde_json::Value> = records
+            .iter()
+            .map(|(a, r)| json!({ "account": a, "usage": r }))
+            .collect();
+        let v = json!({ "daemon_running": daemon_started, "accounts": list });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
+    if records.is_empty() {
+        println!("no logged-in accounts; run agy-<N> and sign in first");
+        return Ok(0);
+    }
+    print!("{}", usage::render(&records));
+    if records.iter().all(|(_, r)| r.is_none()) {
+        println!("no usage recorded yet; the daemon polls every 5 minutes");
+    }
+    if !daemon_started {
+        eprintln!("agy-accounts: daemon is not running; usage will not refresh");
     }
     Ok(0)
 }

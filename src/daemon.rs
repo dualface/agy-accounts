@@ -2,8 +2,9 @@
 //!
 //! Each launcher keeps its connection open while agy runs; EOF means the
 //! instance is gone. A mount is dropped once its account has had no
-//! instances for `UNMOUNT_GRACE`, and the daemon exits after `EXIT_IDLE`
-//! with nothing mounted. When its executable is replaced on disk, the daemon
+//! instances for `UNMOUNT_GRACE`. While any account is logged in the daemon
+//! stays up to poll quota usage; otherwise it exits after `EXIT_IDLE` with
+//! nothing mounted. When its executable is replaced on disk, the daemon
 //! hands over to the new binary without unmounting (see `handover`).
 
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ use crate::paths::Paths;
 use crate::proto::{self, AccountStatus, Request, Response, StatusReport};
 use crate::setup;
 use crate::shared::Shared;
+use crate::usage;
 
 const UNMOUNT_GRACE: Duration = Duration::from_secs(5);
 const EXIT_IDLE: Duration = Duration::from_secs(30);
@@ -107,6 +109,8 @@ fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
     thread::spawn(move || reaper.reap_loop());
     let watcher = Arc::clone(&daemon);
     thread::spawn(move || handover::watch_exe(watcher));
+    let poller = Arc::clone(&daemon);
+    thread::spawn(move || usage::poll_loop(poller));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -307,6 +311,10 @@ impl Daemon {
                 empty_since = now;
             }
             drop(mounts);
+            if !usage::accounts(&self.paths).is_empty() {
+                empty_since = now;
+                continue;
+            }
             let idle = now.duration_since(empty_since);
             if idle >= EXIT_IDLE {
                 self.shutdown("idle");
