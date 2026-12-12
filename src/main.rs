@@ -344,7 +344,7 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
     }
     print!("{}", usage::render(&records));
     if records.iter().all(|(_, r)| r.is_none()) {
-        println!("no usage recorded yet; the daemon polls every 5 minutes");
+        println!("no usage recorded yet; the daemon polls every 5 to 15 minutes");
     }
     if !daemon_started {
         eprintln!("agy-accounts: daemon is not running; usage will not refresh");
