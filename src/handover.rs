@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use fuser::{InitFlags, Session, SessionACL, Version};
+use rustix::fs::inotify;
 use rustix::io::FdFlags;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +35,8 @@ use crate::paths::Paths;
 use crate::shared::{RegistrySnap, Shared, shared_kind};
 
 pub const STATE_VERSION: u32 = 1;
-const STABLE_FOR: Duration = Duration::from_millis(200);
+const SETTLE: Duration = Duration::from_secs(1);
+const STABLE_FOR: Duration = Duration::from_millis(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const FUSE_NOTIFY_RESEND: i32 = 7;
 
@@ -92,15 +95,14 @@ fn ident(path: &Path) -> Option<Ident> {
 }
 
 /// Watches the daemon's own executable for replacement.
-pub struct ExeWatch {
-    pub path: PathBuf,
+struct ExeWatch {
+    path: PathBuf,
     current: Option<Ident>,
-    candidate: Option<(Ident, Instant)>,
     rejected: Option<Ident>,
 }
 
 impl ExeWatch {
-    pub fn new() -> Self {
+    fn new() -> Self {
         let raw = fs::read_link("/proc/self/exe").unwrap_or_default();
         let s = raw.as_os_str().as_bytes();
         let deleted = s.ends_with(b" (deleted)");
@@ -111,32 +113,57 @@ impl ExeWatch {
         Self {
             path,
             current,
-            candidate: None,
             rejected: None,
         }
     }
 
-    /// True once a replacement binary has been stable for `STABLE_FOR`.
-    pub fn replaced(&mut self) -> bool {
-        let Some(id) = ident(&self.path) else {
-            self.candidate = None;
-            return false;
-        };
-        if Some(id) == self.current || Some(id) == self.rejected {
-            self.candidate = None;
-            return false;
+    /// The new binary's identity once it differs from the running one and has
+    /// stopped changing.
+    fn settled_replacement(&self) -> Option<Ident> {
+        let first = ident(&self.path)?;
+        if Some(first) == self.current || Some(first) == self.rejected {
+            return None;
         }
-        match self.candidate {
-            Some((c, since)) if c == id => since.elapsed() >= STABLE_FOR,
-            _ => {
-                self.candidate = Some((id, Instant::now()));
-                false
+        thread::sleep(STABLE_FOR);
+        (ident(&self.path) == Some(first)).then_some(first)
+    }
+}
+
+/// Block on inotify for changes to the daemon's executable and hand over
+/// once a replacement has settled. Costs nothing while the binary is idle.
+pub fn watch_exe(d: Arc<Daemon>) {
+    let mut watch = ExeWatch::new();
+    let path = watch.path.clone();
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        log!("cannot watch executable {}", watch.path.display());
+        return;
+    };
+    let name = name.as_bytes().to_vec();
+    let result = (|| -> rustix::io::Result<()> {
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+        let flags = inotify::WatchFlags::CLOSE_WRITE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::CREATE;
+        inotify::add_watch(&fd, dir, flags)?;
+        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&fd, &mut buf);
+        loop {
+            let event = reader.next()?;
+            if event.file_name().map(|n| n.to_bytes()) != Some(name.as_slice()) {
+                continue;
+            }
+            thread::sleep(SETTLE);
+            let Some(id) = watch.settled_replacement() else {
+                continue;
+            };
+            if let Err(e) = perform(&d, &path) {
+                log!("handover failed, keeping current daemon: {e:#}");
+                watch.rejected = Some(id);
             }
         }
-    }
-
-    pub fn reject_current_candidate(&mut self) {
-        self.rejected = self.candidate.take().map(|(c, _)| c);
+    })();
+    if let Err(e) = result {
+        log!("executable watch stopped: {e}");
     }
 }
 
@@ -417,6 +444,7 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         listener_fd: listener.as_raw_fd(),
         lock_fd,
         handovers: snap.handovers,
+        wake: (Mutex::new(false), std::sync::Condvar::new()),
     });
     for fd in &resend {
         notify_resend(fd.as_fd());

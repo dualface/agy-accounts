@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use fuser::{BackgroundSession, Config, InitFlags, MountOption, Session, Version};
 
 use crate::fs::{AgyFs, State};
-use crate::handover::{self, ExeWatch};
+use crate::handover;
 use crate::log;
 use crate::paths::Paths;
 use crate::proto::{self, AccountStatus, Request, Response, StatusReport};
@@ -31,7 +31,6 @@ use crate::shared::Shared;
 
 const UNMOUNT_GRACE: Duration = Duration::from_secs(5);
 const EXIT_IDLE: Duration = Duration::from_secs(30);
-const TICK: Duration = Duration::from_millis(250);
 
 pub(crate) struct Mount {
     pub(crate) session: Option<BackgroundSession>,
@@ -52,6 +51,7 @@ pub(crate) struct Daemon {
     pub(crate) listener_fd: RawFd,
     pub(crate) lock_fd: OwnedFd,
     pub(crate) handovers: u32,
+    pub(crate) wake: (Mutex<bool>, Condvar),
 }
 
 pub(crate) fn fuse_config(account: u32) -> Config {
@@ -92,6 +92,7 @@ pub fn run(paths: Paths) -> Result<()> {
         listener_fd: listener.as_raw_fd(),
         lock_fd: OwnedFd::from(lock),
         handovers: 0,
+        wake: (Mutex::new(false), Condvar::new()),
     });
     serve(daemon, listener)
 }
@@ -104,6 +105,8 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
 fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
     let reaper = Arc::clone(&daemon);
     thread::spawn(move || reaper.reap_loop());
+    let watcher = Arc::clone(&daemon);
+    thread::spawn(move || handover::watch_exe(watcher));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -194,6 +197,22 @@ impl Daemon {
         self.conns.lock().unwrap().remove(&id);
         self.shared.unregister(id);
         log!("instance {id} exited");
+        self.wake_reaper();
+    }
+
+    fn wake_reaper(&self) {
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_one();
+    }
+
+    /// Sleep until an instance exits, or until `timeout` when one is given.
+    fn wait_for_wake(&self, timeout: Option<Duration>) {
+        let guard = self.wake.0.lock().unwrap();
+        let mut woken = match timeout {
+            Some(t) => self.wake.1.wait_timeout_while(guard, t, |w| !*w).unwrap().0,
+            None => self.wake.1.wait_while(guard, |w| !*w).unwrap(),
+        };
+        *woken = false;
     }
 
     fn status(&self) -> StatusReport {
@@ -256,25 +275,27 @@ impl Daemon {
         Ok(())
     }
 
+    /// Unmounts idle accounts and exits when idle. Event driven: it wakes
+    /// when an instance exits and otherwise only for a pending grace period.
     fn reap_loop(&self) {
-        let mut watch = ExeWatch::new();
         let mut empty_since = Instant::now();
+        let mut wait = Some(EXIT_IDLE);
         loop {
-            thread::sleep(TICK);
-            if watch.replaced()
-                && let Err(e) = handover::perform(self, &watch.path)
-            {
-                log!("handover failed, keeping current daemon: {e:#}");
-                watch.reject_current_candidate();
-            }
+            self.wait_for_wake(wait);
             let now = Instant::now();
             let mut mounts = self.mounts.lock().unwrap();
             let mut to_unmount = Vec::new();
+            wait = None;
             for (account, m) in mounts.iter_mut() {
                 if self.shared.instance_count(*account) > 0 {
                     m.idle_since = None;
-                } else if now.duration_since(*m.idle_since.get_or_insert(now)) >= UNMOUNT_GRACE {
+                    continue;
+                }
+                let idle = now.duration_since(*m.idle_since.get_or_insert(now));
+                if idle >= UNMOUNT_GRACE {
                     to_unmount.push(*account);
+                } else {
+                    wait = Some(wait.map_or(UNMOUNT_GRACE - idle, |w| w.min(UNMOUNT_GRACE - idle)));
                 }
             }
             for account in to_unmount {
@@ -286,8 +307,13 @@ impl Daemon {
                 empty_since = now;
             }
             drop(mounts);
-            if now.duration_since(empty_since) >= EXIT_IDLE {
+            let idle = now.duration_since(empty_since);
+            if idle >= EXIT_IDLE {
                 self.shutdown("idle");
+            }
+            if self.shared.total_instances() == 0 {
+                let left = EXIT_IDLE - idle;
+                wait = Some(wait.map_or(left, |w| w.min(left)));
             }
         }
     }
