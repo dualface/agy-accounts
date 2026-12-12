@@ -1,0 +1,92 @@
+# agy-accounts
+
+让 Antigravity CLI（`agy`）同时以多个账号运行。各账号只隔离登录凭据，其余数据全部共享：对话、brain、设置、插件、历史记录、缓存。
+
+```bash
+agy-1                     # 以账号 1 运行 agy
+agy-2 -c                  # 以账号 2 运行，参数原样传给 agy
+agy-3 -p "summarize"      # 以账号 3 运行一次
+agy-accounts status       # 查看守护进程、已挂载账号和运行中的实例
+```
+
+每个 `agy-N` 都会以 `agy --dangerously-skip-permissions` 启动，并把当前目录及其所在 git 仓库的根目录作为本次会话的信任目录传给 agy，所以不会弹出信任确认。
+
+## 安装
+
+依赖：Linux、`bwrap`（bubblewrap）、`fusermount3`（fuse3）、本机已安装的 `agy`。
+
+```bash
+cargo install --path . --locked
+agy-accounts link            # 在 ~/.local/bin 建立 agy-1..agy-3 软链接
+agy-accounts link --count 5  # 需要更多账号时
+```
+
+每个账号第一次运行 `agy-N` 时需要登录一次。
+
+## 工作原理
+
+agy 把所有状态写在 `~/.gemini/antigravity-cli` 这一个目录里。OAuth token 也在这个目录的顶层，而且它用"写临时文件、再 rename 覆盖"的方式保存。因此无法只替换单个 token 文件，只能把这一层目录整体按账号区分。
+
+```
+agy-N（启动器） ──登记实例──> 守护进程（每个用户一个，按需自动启动）
+     │                            │ 为每个有实例在运行的账号挂载 FUSE：
+     │                            │   ~/.agy-accounts/N/mnt
+     └─ bwrap 私有挂载命名空间
+          ~/.gemini/antigravity-cli  ← ~/.agy-accounts/N/mnt（FUSE 视图）
+          ~/.gemini/antigravity-cli/<各子目录> ← 真实共享目录（直接挂载）
+          ~/.config/antigravity      ← ~/.agy-accounts/N/config-antigravity
+          其余路径                    ← 与本机完全相同
+```
+
+FUSE 视图里，顶层文件分三类处理：
+
+| 文件 | 去向 |
+|---|---|
+| `settings.json`、`keybindings.json`、`history.jsonl` | 共享文件。由守护进程读取后返回，写入时合并回 `~/.gemini/antigravity-cli` |
+| 子目录 | 真实共享目录。已有子目录由 bwrap 直接挂载，运行中新建的子目录由 FUSE 转发 |
+| 其他文件：token、`conversation_summaries.db`（SQLite）、各种缓存、临时文件 | 账号私有，存放在 `~/.agy-accounts/N/store` |
+
+### 共享设置的合并规则
+
+agy 读取共享文件时，守护进程会根据请求的 pid 沿进程树往上查，找到它属于哪个 agy 实例，并记下这个实例读到的版本，作为它的"基准"。
+
+agy 写入时，无论是直接写，还是先写临时文件再 rename：
+- 只把相对该实例基准真正变化了的顶层键写进共享文件。
+- 期间其他实例或账号所做的修改都会保留。
+- 实例手里的旧值不会把别人的修改改回去。
+- 写入后，该实例的基准更新为它刚写出的内容。
+
+`history.jsonl` 只追加该实例新增的行。
+
+写入的内容如果不是合法的 JSON 对象，不会合并进共享文件，而是另存为 `~/.agy-accounts/N/store/<文件名>.rejected`，并记入日志。
+
+### 生命周期
+
+- `agy-N` 运行期间，与守护进程的连接一直保持；连接断开（包括崩溃）即视为实例退出。
+- 账号没有实例运行 5 秒后，卸载它的 FUSE。
+- 所有账号都卸载、空闲 30 秒后，守护进程自动退出。下次运行 `agy-N` 时会自动启动。
+- 不依赖 systemd。日志写在 `~/.agy-accounts/daemon.log`。
+
+## 命令
+
+| 命令 | 说明 |
+|---|---|
+| `agy-accounts run <N> [-- agy 参数]` | 以账号 N 运行 agy，效果等同 `agy-N` |
+| `agy-accounts status [--json]` | 查看守护进程、已挂载账号和实例 |
+| `agy-accounts stop [--force] [--json]` | 卸载所有账号并停止守护进程；有实例在运行时需要 `--force` |
+| `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 软链接 |
+
+## 限制
+
+- 不支持嵌套：在 `agy-N` 会话内部（环境变量 `AGY_ACCOUNT` 已设置）再运行 `agy-M` 会被拒绝。
+- 直接在本机运行 `agy` 时，用的仍是本机原来的账号，相当于第 0 号账号，与各 `agy-N` 共享同一份设置和对话。
+- 每个账号有一份独立的 `conversation_summaries.db`（对话摘要缓存）。别的账号刚创建的对话，可能要等这个缓存补齐后才会出现在对话列表或搜索里。
+- 共享设置按顶层键合并，同一个键被两个实例同时修改时，后写入的生效。
+- 合并依据的是"实例上次读到的版本"。如果 agy 读取了文件，但没有用读到的内容更新它内存里的设置，之后写出的旧值可能覆盖别人的修改。
+
+## 开发
+
+```bash
+cargo test
+cargo clippy --all-targets
+```
