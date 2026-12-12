@@ -31,13 +31,13 @@ agy-accounts usage        # 一次看清所有账号的剩余额度
 
 ```console
 $ agy-accounts usage
-ACCOUNT  GROUP                  WINDOW  REMAINING  RESETS                   UPDATED
-agy-1    Gemini Models          weekly        14%  12-17 09:18 (in 4d22h)   3m ago
-         Gemini Models          5h            73%  12-12 11:18 (in 3m)
-         Claude and GPT models  weekly       100%  12-17 09:15 (in 4d22h)
-         Claude and GPT models  5h           100%
-agy-2    Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)   3m ago
-         Gemini Models          5h           100%
+ACCOUNT       GROUP                  WINDOW  REMAINING  RESETS                   UPDATED
+work (agy-1)  Gemini Models          weekly        14%  12-17 09:18 (in 4d22h)   3m ago
+              Gemini Models          5h            73%  12-12 11:18 (in 3m)
+              Claude and GPT models  weekly       100%  12-17 09:15 (in 4d22h)
+              Claude and GPT models  5h           100%
+home (agy-2)  Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)   3m ago
+              Gemini Models          5h           100%
 ...
 ```
 
@@ -50,6 +50,7 @@ agy-2    Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)   3m a
 - **多账号同时运行**：`agy-1`、`agy-2`、`agy-3` 可以同时开着，互不影响。
 - **只隔离凭据**：对话、设置、插件、历史记录全部共享，换账号不用重新配置。
 - **额度一览**：`agy-accounts usage` 列出每个账号各模型组、各时间窗口的剩余比例和重置时间。
+- **账号别名**：用 `agy-accounts alias` 给账号起名，额度表里一眼认出是哪个账号。
 - **随时升级**：更新 `agy-accounts` 后，正在运行的 `agy` 不用重启。
 - **用法和 `agy` 一样**：所有参数原样传给 `agy`。
 
@@ -109,7 +110,22 @@ agy-accounts link --count 5     # 建立 agy-1 .. agy-5
 - 只统计已经登录过的账号。
 - 某个账号最近一次查询失败时，表格下方会写明原因，同时保留上一次成功的数据。
 - 加 `--json` 输出 JSON，方便脚本使用。
-- 用 `agy-accounts alias <N> <名称>` 给账号起别名后，ACCOUNT 列显示为 `名称 (agy-N)`，更容易辨认。
+
+## 账号别名
+
+账号多了以后，`agy-1`、`agy-2` 不容易对上号。给账号起个别名，`usage` 和 `status` 里就显示为 `名称 (agy-N)`：
+
+```bash
+agy-accounts alias 1 work     # 设置别名
+agy-accounts alias 1          # 查看账号 1 的别名
+agy-accounts alias 1 --clear  # 清除别名
+agy-accounts alias            # 列出全部别名，加 --json 输出 JSON
+```
+
+- 别名最长 32 个字符，不能为空，不能含控制字符，账号之间不能重复。
+- 别名只用于显示，启动账号仍然用 `agy-N`。
+- 别名保存在 `~/.agy-accounts/<N>/alias`，设置后立即生效。
+- `usage --json` 的每个账号多一个 `alias` 字段，没设置时为 `null`。
 
 ## 常用命令
 
