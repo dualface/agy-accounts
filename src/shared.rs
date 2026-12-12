@@ -12,6 +12,8 @@ use crate::log;
 use crate::merge::{merge_json, merge_lines};
 use crate::proto::InstanceStatus;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Json,
@@ -51,7 +53,90 @@ pub struct Shared {
     write_lock: Mutex<()>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct InstanceSnap {
+    pub id: u64,
+    pub account: u32,
+    pub pid: u32,
+    pub cwd: String,
+    pub started_unix: u64,
+    pub bases: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegistrySnap {
+    pub next_id: u64,
+    pub instances: Vec<InstanceSnap>,
+    pub fallback: Vec<(u32, String, Vec<u8>)>,
+}
+
+fn static_name(name: &str) -> Option<&'static str> {
+    shared_kind(name).map(|(n, _)| n)
+}
+
 impl Shared {
+    pub fn snapshot(&self) -> RegistrySnap {
+        let reg = self.registry.lock().unwrap();
+        RegistrySnap {
+            next_id: reg.next_id,
+            instances: reg
+                .instances
+                .iter()
+                .map(|(id, i)| InstanceSnap {
+                    id: *id,
+                    account: i.account,
+                    pid: i.pid,
+                    cwd: i.cwd.clone(),
+                    started_unix: i.started_unix,
+                    bases: i
+                        .bases
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                })
+                .collect(),
+            fallback: reg
+                .fallback
+                .iter()
+                .map(|((a, n), v)| (*a, n.to_string(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn restore(real: PathBuf, snap: RegistrySnap) -> Self {
+        let mut reg = Registry {
+            next_id: snap.next_id,
+            ..Registry::default()
+        };
+        for i in snap.instances {
+            let bases = i
+                .bases
+                .into_iter()
+                .filter_map(|(k, v)| static_name(&k).map(|n| (n, v)))
+                .collect();
+            reg.instances.insert(
+                i.id,
+                Instance {
+                    account: i.account,
+                    pid: i.pid,
+                    cwd: i.cwd,
+                    started_unix: i.started_unix,
+                    bases,
+                },
+            );
+        }
+        for (a, n, v) in snap.fallback {
+            if let Some(n) = static_name(&n) {
+                reg.fallback.insert((a, n), v);
+            }
+        }
+        Self {
+            real,
+            registry: Mutex::new(reg),
+            write_lock: Mutex::new(()),
+        }
+    }
+
     pub fn new(real: PathBuf) -> Self {
         Self {
             real,
@@ -90,7 +175,10 @@ impl Shared {
 
     pub fn instance_count(&self, account: u32) -> usize {
         let reg = self.registry.lock().unwrap();
-        reg.instances.values().filter(|i| i.account == account).count()
+        reg.instances
+            .values()
+            .filter(|i| i.account == account)
+            .count()
     }
 
     pub fn total_instances(&self) -> usize {
@@ -166,7 +254,10 @@ impl Shared {
     fn base(&self, account: u32, pid: u32, name: &'static str) -> Option<Vec<u8>> {
         let mut reg = self.registry.lock().unwrap();
         match Self::attribute(&mut reg, account, pid) {
-            Some(id) => reg.instances.get(&id).and_then(|i| i.bases.get(name).cloned()),
+            Some(id) => reg
+                .instances
+                .get(&id)
+                .and_then(|i| i.bases.get(name).cloned()),
             None => reg.fallback.get(&(account, name)).cloned(),
         }
     }
@@ -249,7 +340,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777))?;
+    fs::set_permissions(
+        &tmp,
+        std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777),
+    )?;
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })

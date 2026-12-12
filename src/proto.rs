@@ -23,6 +23,10 @@ pub enum Response {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub daemon_pid: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub handovers: u32,
     pub accounts: Vec<AccountStatus>,
 }
 

@@ -1,5 +1,6 @@
 mod daemon;
 mod fs;
+mod handover;
 mod launcher;
 mod merge;
 mod paths;
@@ -142,7 +143,14 @@ enum Cmd {
     },
     /// Run the daemon in the foreground (started automatically).
     #[command(hide = true)]
-    Daemon,
+    Daemon {
+        /// Resume from a handover state descriptor (internal).
+        #[arg(long)]
+        resume_fd: Option<i32>,
+        /// Print the supported handover state version and exit (internal).
+        #[arg(long)]
+        handover_version: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -167,7 +175,18 @@ fn real_main() -> Result<i32> {
         Cmd::Status { json } => status(&paths, json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
-        Cmd::Daemon => daemon::run(paths).map(|()| 0),
+        Cmd::Daemon {
+            handover_version: true,
+            ..
+        } => {
+            println!("{}", handover::STATE_VERSION);
+            Ok(0)
+        }
+        Cmd::Daemon {
+            resume_fd: Some(fd),
+            ..
+        } => daemon::resume(paths, fd).map(|()| 0),
+        Cmd::Daemon { .. } => daemon::run(paths).map(|()| 0),
     }
 }
 
@@ -178,7 +197,9 @@ fn request(paths: &Paths, req: &Request) -> Result<Option<Response>> {
     let mut writer = stream.try_clone()?;
     proto::send(&mut writer, req)?;
     let mut reader = BufReader::new(stream);
-    proto::recv(&mut reader)?.context("daemon closed the connection").map(Some)
+    proto::recv(&mut reader)?
+        .context("daemon closed the connection")
+        .map(Some)
 }
 
 fn status(paths: &Paths, as_json: bool) -> Result<i32> {
@@ -189,7 +210,13 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
     };
     if as_json {
         let v = match &report {
-            Some(r) => json!({ "running": true, "daemon_pid": r.daemon_pid, "accounts": r.accounts }),
+            Some(r) => json!({
+                "running": true,
+                "daemon_pid": r.daemon_pid,
+                "version": r.version,
+                "handovers": r.handovers,
+                "accounts": r.accounts,
+            }),
             None => json!({ "running": false, "accounts": [] }),
         };
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -199,13 +226,20 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
         println!("daemon: not running");
         return Ok(0);
     };
-    println!("daemon: running (pid {})", r.daemon_pid);
+    println!(
+        "daemon: running (pid {}, version {}, handovers {})",
+        r.daemon_pid, r.version, r.handovers
+    );
     if r.accounts.is_empty() {
         println!("no accounts mounted");
     }
     for a in &r.accounts {
         let state = if a.mounted { "mounted" } else { "not mounted" };
-        println!("account {}: {state}, {} instance(s)", a.account, a.instances.len());
+        println!(
+            "account {}: {state}, {} instance(s)",
+            a.account,
+            a.instances.len()
+        );
         for i in &a.instances {
             println!("  instance {} pid {} cwd {}", i.id, i.pid, i.cwd);
         }
@@ -221,7 +255,10 @@ fn stop(paths: &Paths, force: bool, as_json: bool) -> Result<i32> {
         Some(other) => bail!("unexpected daemon reply: {other:?}"),
     };
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&json!({ "ok": ok, "message": message }))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": ok, "message": message }))?
+        );
     } else if ok {
         println!("{message}");
     } else {
@@ -244,7 +281,10 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
         links.push(link.display().to_string());
     }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&json!({ "target": exe, "links": links }))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "target": exe, "links": links }))?
+        );
     } else {
         for l in &links {
             println!("{l} -> {}", exe.display());

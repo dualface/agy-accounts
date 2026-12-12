@@ -31,7 +31,10 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
         bail!("daemon is not reachable and cannot be started from inside an agy-accounts session");
     }
     fs::create_dir_all(&paths.root)?;
-    let log = OpenOptions::new().create(true).append(true).open(paths.log())?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log())?;
     let exe = env::current_exe().context("locate own executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
@@ -53,7 +56,10 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err(anyhow!("daemon did not come up; see {}", paths.log().display()))
+    Err(anyhow!(
+        "daemon did not come up; see {}",
+        paths.log().display()
+    ))
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -103,22 +109,7 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
     let agy = agy_binary(paths)?;
     let cwd = env::current_dir().context("current directory")?;
 
-    let stream = connect_or_spawn(paths)?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    proto::send(
-        &mut writer,
-        &Request::Register {
-            account,
-            pid: std::process::id(),
-            cwd: cwd.display().to_string(),
-        },
-    )?;
-    let mountpoint = match proto::recv::<_, Response>(&mut reader)? {
-        Some(Response::Ready { mountpoint }) => PathBuf::from(mountpoint),
-        Some(Response::Error { message }) => bail!("daemon: {message}"),
-        other => bail!("unexpected daemon reply: {other:?}"),
-    };
+    let (writer, reader, mountpoint) = register(paths, account, &cwd)?;
 
     let ap = paths.account(account);
     let mut cmd = Command::new(bwrap);
@@ -159,6 +150,47 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
+type Registration = (UnixStream, BufReader<UnixStream>, PathBuf);
+
+/// Register this instance. A connection dropped before the reply (the daemon
+/// was handing over or exiting) is retried with a fresh connection.
+fn register(paths: &Paths, account: u32, cwd: &Path) -> Result<Registration> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let attempt = (|| -> Result<Option<Registration>> {
+            let stream = connect_or_spawn(paths)?;
+            let mut writer = stream.try_clone()?;
+            let mut reader = BufReader::new(stream);
+            let req = Request::Register {
+                account,
+                pid: std::process::id(),
+                cwd: cwd.display().to_string(),
+            };
+            if proto::send(&mut writer, &req).is_err() {
+                return Ok(None);
+            }
+            match proto::recv::<_, Response>(&mut reader) {
+                Ok(Some(Response::Ready { mountpoint })) => {
+                    Ok(Some((writer, reader, PathBuf::from(mountpoint))))
+                }
+                Ok(Some(Response::Error { message })) => bail!("daemon: {message}"),
+                Ok(Some(other)) => bail!("unexpected daemon reply: {other:?}"),
+                Ok(None) | Err(_) => Ok(None),
+            }
+        })()?;
+        if let Some(r) = attempt {
+            return Ok(r);
+        }
+        if Instant::now() > deadline {
+            bail!(
+                "daemon kept closing the connection; see {}",
+                paths.log().display()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn bind(cmd: &mut Command, src: &Path, dst: &Path) {
     cmd.arg("--bind").arg(src).arg(dst);
 }
@@ -178,7 +210,10 @@ mod tests {
 
     #[test]
     fn parses_account_links() {
-        assert_eq!(account_from_argv0(OsStr::new("/home/u/.local/bin/agy-2")), Some(2));
+        assert_eq!(
+            account_from_argv0(OsStr::new("/home/u/.local/bin/agy-2")),
+            Some(2)
+        );
         assert_eq!(account_from_argv0(OsStr::new("agy-12")), Some(12));
         assert_eq!(account_from_argv0(OsStr::new("agy-0")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy-accounts")), None);

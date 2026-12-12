@@ -59,13 +59,20 @@ fn migrate_legacy(paths: &Paths, n: u32) -> Result<()> {
                     let target = paths.real.join(&name);
                     if !target.exists() {
                         fs::rename(&p, &target)?;
-                        log!("account {n}: moved legacy dir {} to shared", name.to_string_lossy());
+                        log!(
+                            "account {n}: moved legacy dir {} to shared",
+                            name.to_string_lossy()
+                        );
                     }
                 }
             } else if name.to_str().and_then(shared_kind).is_some() {
                 let dst = ap.store.join(format!("{}.legacy", name.to_string_lossy()));
                 fs::rename(&p, &dst)?;
-                log!("account {n}: kept legacy {} as {}", name.to_string_lossy(), dst.display());
+                log!(
+                    "account {n}: kept legacy {} as {}",
+                    name.to_string_lossy(),
+                    dst.display()
+                );
             } else {
                 let dst = ap.store.join(&name);
                 if !dst.exists() {

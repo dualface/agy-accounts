@@ -1,0 +1,493 @@
+//! Live handover to a replaced binary.
+//!
+//! When the executable on disk changes, the daemon freezes FUSE handling
+//! (write-locks the gate, so in-flight requests finish and new ones park
+//! before doing any work), writes its state to a memfd, clears close-on-exec
+//! on every descriptor that must survive and execs the new binary in place.
+//! The new process adopts the /dev/fuse connections without a handshake and
+//! sends FUSE_NOTIFY_RESEND so the kernel re-queues the parked requests.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use fuser::{InitFlags, Session, SessionACL, Version};
+use rustix::io::FdFlags;
+use serde::{Deserialize, Serialize};
+
+use crate::daemon::{Daemon, Mount, fuse_config};
+use crate::fs::{AgyFs, Handle, Node, State};
+use crate::log;
+use crate::paths::Paths;
+use crate::shared::{RegistrySnap, Shared, shared_kind};
+
+pub const STATE_VERSION: u32 = 1;
+const STABLE_FOR: Duration = Duration::from_millis(200);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const FUSE_NOTIFY_RESEND: i32 = 7;
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    version: u32,
+    handovers: u32,
+    listener_fd: RawFd,
+    lock_fd: RawFd,
+    mounts: Vec<MountSnap>,
+    registry: RegistrySnap,
+    conns: Vec<(u64, RawFd)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MountSnap {
+    account: u32,
+    fuse_fd: RawFd,
+    proto: (u32, u32),
+    negotiated: u64,
+    capabilities: u64,
+    fs: FsSnap,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FsSnap {
+    next_ino: u64,
+    next_fh: u64,
+    inodes: Vec<(u64, NodeSnap)>,
+    handles: Vec<(u64, HandleSnap)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum NodeSnap {
+    Root,
+    Shared(String),
+    Path(Vec<u8>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum HandleSnap {
+    File(RawFd),
+    Shared {
+        name: String,
+        buf: Vec<u8>,
+        dirty: bool,
+        pid: u32,
+    },
+}
+
+type Ident = (u64, u64, u64, i64, i64);
+
+fn ident(path: &Path) -> Option<Ident> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
+
+/// Watches the daemon's own executable for replacement.
+pub struct ExeWatch {
+    pub path: PathBuf,
+    current: Option<Ident>,
+    candidate: Option<(Ident, Instant)>,
+    rejected: Option<Ident>,
+}
+
+impl ExeWatch {
+    pub fn new() -> Self {
+        let raw = fs::read_link("/proc/self/exe").unwrap_or_default();
+        let s = raw.as_os_str().as_bytes();
+        let deleted = s.ends_with(b" (deleted)");
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            s.strip_suffix(b" (deleted)").unwrap_or(s).to_vec(),
+        ));
+        let current = if deleted { None } else { ident(&path) };
+        Self {
+            path,
+            current,
+            candidate: None,
+            rejected: None,
+        }
+    }
+
+    /// True once a replacement binary has been stable for `STABLE_FOR`.
+    pub fn replaced(&mut self) -> bool {
+        let Some(id) = ident(&self.path) else {
+            self.candidate = None;
+            return false;
+        };
+        if Some(id) == self.current || Some(id) == self.rejected {
+            self.candidate = None;
+            return false;
+        }
+        match self.candidate {
+            Some((c, since)) if c == id => since.elapsed() >= STABLE_FOR,
+            _ => {
+                self.candidate = Some((id, Instant::now()));
+                false
+            }
+        }
+    }
+
+    pub fn reject_current_candidate(&mut self) {
+        self.rejected = self.candidate.take().map(|(c, _)| c);
+    }
+}
+
+fn set_cloexec(fd: RawFd, on: bool) {
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let flags = if on {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::empty()
+    };
+    let _ = rustix::io::fcntl_setfd(fd, flags);
+}
+
+fn probe_version(exe: &Path) -> Result<u32> {
+    let mut child = Command::new(exe)
+        .args(["daemon", "--handover-version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("run new binary")?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("new binary did not answer the version probe");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out)?;
+    out.trim()
+        .parse()
+        .context("new binary does not support handover")
+}
+
+fn snap_state(st: &State, fds: &mut Vec<RawFd>) -> FsSnap {
+    FsSnap {
+        next_ino: st.next_ino,
+        next_fh: st.next_fh,
+        inodes: st
+            .by_ino
+            .iter()
+            .map(|(i, n)| {
+                let n = match n {
+                    Node::Root => NodeSnap::Root,
+                    Node::Shared(name, _) => NodeSnap::Shared(name.to_string()),
+                    Node::Path(p) => NodeSnap::Path(p.as_os_str().as_bytes().to_vec()),
+                };
+                (*i, n)
+            })
+            .collect(),
+        handles: st
+            .handles
+            .iter()
+            .map(|(fh, h)| {
+                let h = match h {
+                    Handle::File(f) => {
+                        fds.push(f.as_raw_fd());
+                        HandleSnap::File(f.as_raw_fd())
+                    }
+                    Handle::Shared {
+                        name,
+                        buf,
+                        dirty,
+                        pid,
+                        ..
+                    } => HandleSnap::Shared {
+                        name: name.to_string(),
+                        buf: buf.clone(),
+                        dirty: *dirty,
+                        pid: *pid,
+                    },
+                };
+                (*fh, h)
+            })
+            .collect(),
+    }
+}
+
+/// Freeze, snapshot and exec the replacement. Returns only on failure, with
+/// the daemon left running as before.
+pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
+    let version = probe_version(exe)?;
+    if version != STATE_VERSION {
+        bail!("new binary uses handover state v{version}, this daemon writes v{STATE_VERSION}");
+    }
+    let _setup = d.setup_lock.lock().unwrap();
+    let mounts = d.mounts.lock().unwrap();
+    let _frozen = d.gate.write().unwrap();
+
+    let mut fds = vec![d.listener_fd, d.lock_fd.as_raw_fd()];
+    let mut mount_snaps = Vec::new();
+    for (account, m) in mounts.iter() {
+        let st = m.state.lock().unwrap();
+        fds.push(m.fuse_fd.as_raw_fd());
+        let (v, neg, caps) = m.negotiated;
+        mount_snaps.push(MountSnap {
+            account: *account,
+            fuse_fd: m.fuse_fd.as_raw_fd(),
+            proto: (v.0, v.1),
+            negotiated: neg.bits(),
+            capabilities: caps.bits(),
+            fs: snap_state(&st, &mut fds),
+        });
+    }
+    let conns: Vec<(u64, RawFd)> = d
+        .conns
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
+    fds.extend(conns.iter().map(|c| c.1));
+    let snap = Snapshot {
+        version: STATE_VERSION,
+        handovers: d.handovers + 1,
+        listener_fd: d.listener_fd,
+        lock_fd: d.lock_fd.as_raw_fd(),
+        mounts: mount_snaps,
+        registry: d.shared.snapshot(),
+        conns,
+    };
+
+    let memfd = rustix::fs::memfd_create("agy-accounts-handover", rustix::fs::MemfdFlags::empty())?;
+    let mut state_file = File::from(memfd);
+    state_file.write_all(&serde_json::to_vec(&snap)?)?;
+    state_file.seek(SeekFrom::Start(0))?;
+
+    for fd in &fds {
+        set_cloexec(*fd, false);
+    }
+    log!(
+        "handing over to {} ({} mount(s), {} instance(s))",
+        exe.display(),
+        snap.mounts.len(),
+        snap.conns.len()
+    );
+    let err = Command::new(exe)
+        .args(["daemon", "--resume-fd", &state_file.as_raw_fd().to_string()])
+        .exec();
+    for fd in &fds {
+        set_cloexec(*fd, true);
+    }
+    Err(err).context("exec new binary")
+}
+
+fn restore_state(fs: FsSnap) -> State {
+    let mut st = State {
+        next_ino: fs.next_ino,
+        next_fh: fs.next_fh,
+        ..State::default()
+    };
+    for (i, n) in fs.inodes {
+        let node = match n {
+            NodeSnap::Root => Node::Root,
+            NodeSnap::Shared(name) => match shared_kind(&name) {
+                Some((n, k)) => Node::Shared(n, k),
+                None => continue,
+            },
+            NodeSnap::Path(p) => Node::Path(PathBuf::from(std::ffi::OsString::from_vec(p))),
+        };
+        st.by_ino.insert(i, node.clone());
+        st.by_node.insert(node, i);
+    }
+    for (fh, h) in fs.handles {
+        let h = match h {
+            HandleSnap::File(fd) => Handle::File(unsafe { File::from_raw_fd(fd) }),
+            HandleSnap::Shared {
+                name,
+                buf,
+                dirty,
+                pid,
+            } => match shared_kind(&name) {
+                Some((name, kind)) => Handle::Shared {
+                    name,
+                    kind,
+                    buf,
+                    dirty,
+                    pid,
+                },
+                None => continue,
+            },
+        };
+        st.handles.insert(fh, h);
+    }
+    st
+}
+
+fn notify_resend(fd: BorrowedFd<'_>) {
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(&16u32.to_ne_bytes());
+    hdr[4..8].copy_from_slice(&FUSE_NOTIFY_RESEND.to_ne_bytes());
+    if let Err(e) = rustix::io::write(fd, &hdr) {
+        log!("FUSE_NOTIFY_RESEND failed: {e}");
+    }
+}
+
+/// Rebuild the daemon from a handover snapshot in the freshly exec'd process.
+pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListener)> {
+    let mut raw = String::new();
+    unsafe { File::from_raw_fd(state_fd) }.read_to_string(&mut raw)?;
+    let snap: Snapshot = serde_json::from_str(&raw).context("parse handover state")?;
+    if snap.version != STATE_VERSION {
+        bail!("unsupported handover state v{}", snap.version);
+    }
+    let mut all_fds = vec![snap.listener_fd, snap.lock_fd];
+    for m in &snap.mounts {
+        all_fds.push(m.fuse_fd);
+        all_fds.extend(m.fs.handles.iter().filter_map(|(_, h)| match h {
+            HandleSnap::File(fd) => Some(*fd),
+            HandleSnap::Shared { .. } => None,
+        }));
+    }
+    all_fds.extend(snap.conns.iter().map(|c| c.1));
+    for fd in &all_fds {
+        set_cloexec(*fd, true);
+    }
+
+    let listener = unsafe { UnixListener::from_raw_fd(snap.listener_fd) };
+    let lock_fd = unsafe { OwnedFd::from_raw_fd(snap.lock_fd) };
+    let shared = Arc::new(Shared::restore(paths.real.clone(), snap.registry));
+    let gate = Arc::new(RwLock::new(()));
+    let mut mounts = HashMap::new();
+    let mut resend = Vec::new();
+    for m in snap.mounts {
+        let ap = paths.account(m.account);
+        let fs = AgyFs::with_state(
+            m.account,
+            paths.real.clone(),
+            ap.store.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&gate),
+            restore_state(m.fs),
+        );
+        let state = fs.state_handle();
+        let fuse = unsafe { OwnedFd::from_raw_fd(m.fuse_fd) };
+        let keep = rustix::io::fcntl_dupfd_cloexec(&fuse, 0)?;
+        let version = Version(m.proto.0, m.proto.1);
+        let negotiated = InitFlags::from_bits_retain(m.negotiated);
+        let caps = InitFlags::from_bits_retain(m.capabilities);
+        let session = Session::resume_fd(
+            fs,
+            fuse,
+            SessionACL::Owner,
+            fuse_config(m.account),
+            version,
+            negotiated,
+            caps,
+        )
+        .spawn()
+        .with_context(|| format!("resume account {}", m.account))?;
+        resend.push(rustix::io::fcntl_dupfd_cloexec(&keep, 0)?);
+        mounts.insert(
+            m.account,
+            Mount {
+                session: Some(session),
+                fuse_fd: keep,
+                negotiated: (version, negotiated, caps),
+                state,
+                resumed: true,
+                idle_since: None,
+            },
+        );
+    }
+
+    let daemon = Arc::new(Daemon {
+        paths,
+        shared,
+        gate,
+        mounts: Mutex::new(mounts),
+        setup_lock: Mutex::new(()),
+        conns: Mutex::new(HashMap::new()),
+        listener_fd: listener.as_raw_fd(),
+        lock_fd,
+        handovers: snap.handovers,
+    });
+    for fd in &resend {
+        notify_resend(fd.as_fd());
+    }
+    for (id, fd) in snap.conns {
+        daemon.conns.lock().unwrap().insert(id, fd);
+        let d = Arc::clone(&daemon);
+        thread::spawn(move || {
+            let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+            d.instance_gone(id);
+        });
+    }
+    log!(
+        "resumed after handover #{} (pid {})",
+        snap.handovers,
+        std::process::id()
+    );
+    Ok((daemon, listener))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::Kind;
+
+    #[test]
+    fn fs_state_round_trips() {
+        let mut st = State::default();
+        let root = st.ino(Node::Root);
+        let shared = st.ino(Node::Shared("settings.json", Kind::Json));
+        let path = st.ino(Node::Path(PathBuf::from("/s/token")));
+        let devnull = File::open("/dev/null").unwrap();
+        let file_fh = st.add_handle(Handle::File(devnull));
+        let shared_fh = st.add_handle(Handle::Shared {
+            name: "settings.json",
+            kind: Kind::Json,
+            buf: b"{}".to_vec(),
+            dirty: true,
+            pid: 42,
+        });
+        let mut fds = Vec::new();
+        let snap = snap_state(&st, &mut fds);
+        assert_eq!(fds.len(), 1);
+        let json = serde_json::to_vec(&snap).unwrap();
+        std::mem::forget(st);
+        let back = restore_state(serde_json::from_slice(&json).unwrap());
+        assert_eq!(back.by_ino[&root], Node::Root);
+        assert_eq!(
+            back.by_ino[&shared],
+            Node::Shared("settings.json", Kind::Json)
+        );
+        assert_eq!(back.by_ino[&path], Node::Path(PathBuf::from("/s/token")));
+        assert_eq!(back.by_node[&Node::Path(PathBuf::from("/s/token"))], path);
+        assert!(matches!(back.handles[&file_fh], Handle::File(_)));
+        match &back.handles[&shared_fh] {
+            Handle::Shared {
+                name,
+                buf,
+                dirty,
+                pid,
+                ..
+            } => {
+                assert_eq!(
+                    (*name, buf.as_slice(), *dirty, *pid),
+                    ("settings.json", &b"{}"[..], true, 42)
+                );
+            }
+            Handle::File(_) => panic!("expected shared handle"),
+        }
+        assert_eq!((back.next_ino, back.next_fh), (3, 2));
+    }
+}

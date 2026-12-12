@@ -11,3 +11,8 @@ libc = "0.2.191"
 rustix = { version = "1", features = ["fs", "process", "net", "mount"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+# Vendored fuser 0.19.0 with Session::resume_fd / negotiated_state for
+# daemon handover (see vendor/fuser/PATCHES.md).
+[patch.crates-io]
+fuser = { path = "vendor/fuser" }

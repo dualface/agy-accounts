@@ -7,5 +7,5 @@ build:
 	cargo build --release --locked
 
 install:
-	cargo install --path . --locked --root $(PREFIX)
+	cargo install --path . --locked --force --root $(PREFIX)
 	$(PREFIX)/bin/agy-accounts link --count $(ACCOUNTS) --dir $(PREFIX)/bin

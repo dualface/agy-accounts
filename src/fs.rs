@@ -15,14 +15,13 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow, WriteFlags,
+    INodeNo, LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use rustix::fs::{Mode, OFlags};
 
@@ -34,13 +33,13 @@ const NO_TTL: Duration = Duration::ZERO;
 const GEN: Generation = Generation(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Node {
+pub(crate) enum Node {
     Root,
     Shared(&'static str, Kind),
     Path(PathBuf),
 }
 
-enum Handle {
+pub(crate) enum Handle {
     File(File),
     Shared {
         name: &'static str,
@@ -52,16 +51,16 @@ enum Handle {
 }
 
 #[derive(Default)]
-struct State {
-    by_ino: HashMap<u64, Node>,
-    by_node: HashMap<Node, u64>,
-    next_ino: u64,
-    handles: HashMap<u64, Handle>,
-    next_fh: u64,
+pub(crate) struct State {
+    pub(crate) by_ino: HashMap<u64, Node>,
+    pub(crate) by_node: HashMap<Node, u64>,
+    pub(crate) next_ino: u64,
+    pub(crate) handles: HashMap<u64, Handle>,
+    pub(crate) next_fh: u64,
 }
 
 impl State {
-    fn ino(&mut self, node: Node) -> u64 {
+    pub(crate) fn ino(&mut self, node: Node) -> u64 {
         if let Some(i) = self.by_node.get(&node) {
             return *i;
         }
@@ -76,7 +75,7 @@ impl State {
         self.by_ino.get(&ino.0).cloned().ok_or(Errno::ENOENT)
     }
 
-    fn add_handle(&mut self, h: Handle) -> u64 {
+    pub(crate) fn add_handle(&mut self, h: Handle) -> u64 {
         self.next_fh += 1;
         self.handles.insert(self.next_fh, h);
         self.next_fh
@@ -98,7 +97,11 @@ impl State {
             .filter_map(|(i, n)| match n {
                 Node::Path(p) if p.starts_with(from) => {
                     let rest = p.strip_prefix(from).unwrap();
-                    let moved = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                    let moved = if rest.as_os_str().is_empty() {
+                        to.to_path_buf()
+                    } else {
+                        to.join(rest)
+                    };
                     Some((*i, moved))
                 }
                 _ => None,
@@ -118,7 +121,8 @@ pub struct AgyFs {
     real: PathBuf,
     store: PathBuf,
     shared: Arc<Shared>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    gate: Arc<RwLock<()>>,
 }
 
 fn errno(e: io::Error) -> Errno {
@@ -160,17 +164,39 @@ fn attr_from_meta(ino: u64, m: &fs::Metadata) -> FileAttr {
 }
 
 impl AgyFs {
-    pub fn new(account: u32, real: PathBuf, store: PathBuf, shared: Arc<Shared>) -> Self {
+    pub fn new(
+        account: u32,
+        real: PathBuf,
+        store: PathBuf,
+        shared: Arc<Shared>,
+        gate: Arc<RwLock<()>>,
+    ) -> Self {
         let mut state = State::default();
         let root = state.ino(Node::Root);
         debug_assert_eq!(root, INodeNo::ROOT.0);
+        Self::with_state(account, real, store, shared, gate, state)
+    }
+
+    pub(crate) fn with_state(
+        account: u32,
+        real: PathBuf,
+        store: PathBuf,
+        shared: Arc<Shared>,
+        gate: Arc<RwLock<()>>,
+        state: State,
+    ) -> Self {
         Self {
             account,
             real,
             store,
             shared,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
+            gate,
         }
+    }
+
+    pub(crate) fn state_handle(&self) -> Arc<Mutex<State>> {
+        Arc::clone(&self.state)
     }
 
     fn child(&self, parent: &Node, name: &OsStr) -> Result<Node, Errno> {
@@ -220,12 +246,22 @@ impl AgyFs {
         }
     }
 
-    fn open_shared(&self, pid: u32, name: &'static str, kind: Kind, trunc: bool) -> Result<u64, Errno> {
+    fn open_shared(
+        &self,
+        pid: u32,
+        name: &'static str,
+        kind: Kind,
+        trunc: bool,
+    ) -> Result<u64, Errno> {
         let buf = if trunc {
-            self.shared.read_for(self.account, pid, name).map_err(errno)?;
+            self.shared
+                .read_for(self.account, pid, name)
+                .map_err(errno)?;
             Vec::new()
         } else {
-            self.shared.read_for(self.account, pid, name).map_err(errno)?
+            self.shared
+                .read_for(self.account, pid, name)
+                .map_err(errno)?
         };
         Ok(self.state.lock().unwrap().add_handle(Handle::Shared {
             name,
@@ -236,7 +272,13 @@ impl AgyFs {
         }))
     }
 
-    fn commit(&self, pid: u32, name: &'static str, kind: Kind, content: &[u8]) -> Result<(), Errno> {
+    fn commit(
+        &self,
+        pid: u32,
+        name: &'static str,
+        kind: Kind,
+        content: &[u8],
+    ) -> Result<(), Errno> {
         self.shared
             .commit(self.account, pid, name, kind, content, &self.store)
             .map_err(|e| {
@@ -247,13 +289,15 @@ impl AgyFs {
 
     fn open_path(path: &Path, flags: i32, mode: u32) -> Result<File, Errno> {
         let flags = OFlags::from_bits_retain(flags as u32) | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let fd = rustix::fs::open(path, flags, Mode::from_raw_mode(mode)).map_err(|e| Errno::from_i32(e.raw_os_error()))?;
+        let fd = rustix::fs::open(path, flags, Mode::from_raw_mode(mode))
+            .map_err(|e| Errno::from_i32(e.raw_os_error()))?;
         Ok(File::from(fd))
     }
 }
 
 impl Filesystem for AgyFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _gate = self.gate.read().unwrap();
         let parent = match self.state.lock().unwrap().node(parent) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -265,6 +309,7 @@ impl Filesystem for AgyFs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _gate = self.gate.read().unwrap();
         let node = match self.state.lock().unwrap().node(ino) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -294,6 +339,7 @@ impl Filesystem for AgyFs {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let _gate = self.gate.read().unwrap();
         let node = match self.state.lock().unwrap().node(ino) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -302,7 +348,8 @@ impl Filesystem for AgyFs {
             match &node {
                 Node::Path(p) => {
                     if let Some(m) = mode {
-                        fs::set_permissions(p, fs::Permissions::from_mode(m & 0o7777)).map_err(errno)?;
+                        fs::set_permissions(p, fs::Permissions::from_mode(m & 0o7777))
+                            .map_err(errno)?;
                     }
                     if let Some(sz) = size {
                         let st = self.state.lock().unwrap();
@@ -310,28 +357,53 @@ impl Filesystem for AgyFs {
                             Some(Handle::File(f)) => f.set_len(sz).map_err(errno)?,
                             _ => {
                                 drop(st);
-                                fs::OpenOptions::new().write(true).open(p).and_then(|f| f.set_len(sz)).map_err(errno)?
+                                fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(p)
+                                    .and_then(|f| f.set_len(sz))
+                                    .map_err(errno)?
                             }
                         }
                     }
                     if atime.is_some() || mtime.is_some() {
                         let conv = |t: Option<TimeOrNow>| match t {
-                            None => rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT },
-                            Some(TimeOrNow::Now) => rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_NOW },
+                            None => rustix::fs::Timespec {
+                                tv_sec: 0,
+                                tv_nsec: rustix::fs::UTIME_OMIT,
+                            },
+                            Some(TimeOrNow::Now) => rustix::fs::Timespec {
+                                tv_sec: 0,
+                                tv_nsec: rustix::fs::UTIME_NOW,
+                            },
                             Some(TimeOrNow::SpecificTime(st)) => {
-                                let d = st.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-                                rustix::fs::Timespec { tv_sec: d.as_secs() as i64, tv_nsec: d.subsec_nanos() as _ }
+                                let d = st
+                                    .duration_since(SystemTime::UNIX_EPOCH)
+                                    .unwrap_or_default();
+                                rustix::fs::Timespec {
+                                    tv_sec: d.as_secs() as i64,
+                                    tv_nsec: d.subsec_nanos() as _,
+                                }
                             }
                         };
-                        let times = rustix::fs::Timestamps { last_access: conv(atime), last_modification: conv(mtime) };
-                        rustix::fs::utimensat(rustix::fs::CWD, p, &times, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                            .map_err(|e| Errno::from_i32(e.raw_os_error()))?;
+                        let times = rustix::fs::Timestamps {
+                            last_access: conv(atime),
+                            last_modification: conv(mtime),
+                        };
+                        rustix::fs::utimensat(
+                            rustix::fs::CWD,
+                            p,
+                            &times,
+                            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                        )
+                        .map_err(|e| Errno::from_i32(e.raw_os_error()))?;
                     }
                 }
                 Node::Shared(..) => {
                     if let Some(sz) = size {
                         let mut st = self.state.lock().unwrap();
-                        if let Some(Handle::Shared { buf, dirty, .. }) = fh.and_then(|h| st.handles.get_mut(&h.0)) {
+                        if let Some(Handle::Shared { buf, dirty, .. }) =
+                            fh.and_then(|h| st.handles.get_mut(&h.0))
+                        {
                             buf.resize(sz as usize, 0);
                             *dirty = true;
                         }
@@ -347,10 +419,11 @@ impl Filesystem for AgyFs {
         if let Node::Shared(..) = node {
             let st = self.state.lock().unwrap();
             if let Some(Handle::Shared { buf, .. }) = fh.and_then(|h| st.handles.get(&h.0))
-                && let Ok((mut a, _)) = self.attr(ino.0, &node) {
-                    a.size = buf.len() as u64;
-                    return reply.attr(&NO_TTL, &a);
-                }
+                && let Ok((mut a, _)) = self.attr(ino.0, &node)
+            {
+                a.size = buf.len() as u64;
+                return reply.attr(&NO_TTL, &a);
+            }
         }
         match self.attr(ino.0, &node) {
             Ok((a, ttl)) => reply.attr(&ttl, &a),
@@ -359,6 +432,7 @@ impl Filesystem for AgyFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _gate = self.gate.read().unwrap();
         match self.state.lock().unwrap().node(ino) {
             Ok(Node::Path(p)) => match fs::read_link(&p) {
                 Ok(t) => reply.data(t.as_os_str().as_bytes()),
@@ -379,6 +453,7 @@ impl Filesystem for AgyFs {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let _gate = self.gate.read().unwrap();
         let parent = match self.state.lock().unwrap().node(parent) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -395,6 +470,7 @@ impl Filesystem for AgyFs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _gate = self.gate.read().unwrap();
         let parent = match self.state.lock().unwrap().node(parent) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -414,6 +490,7 @@ impl Filesystem for AgyFs {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _gate = self.gate.read().unwrap();
         let parent = match self.state.lock().unwrap().node(parent) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -437,6 +514,7 @@ impl Filesystem for AgyFs {
         _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let _gate = self.gate.read().unwrap();
         let parent = match self.state.lock().unwrap().node(parent) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -462,6 +540,7 @@ impl Filesystem for AgyFs {
         _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
+        let _gate = self.gate.read().unwrap();
         let (src, dst) = {
             let st = self.state.lock().unwrap();
             match (st.node(parent), st.node(newparent)) {
@@ -483,13 +562,24 @@ impl Filesystem for AgyFs {
                     return reply.error(e);
                 }
                 let _ = fs::remove_file(&from);
-                self.state.lock().unwrap().retarget(&Node::Path(from), Node::Shared(n, k));
+                self.state
+                    .lock()
+                    .unwrap()
+                    .retarget(&Node::Path(from), Node::Shared(n, k));
                 reply.ok()
             }
             (Node::Shared(n, k), Node::Path(to)) => {
-                match self.shared.current(n).map(|c| c.unwrap_or_default()).and_then(|c| fs::write(&to, c)) {
+                match self
+                    .shared
+                    .current(n)
+                    .map(|c| c.unwrap_or_default())
+                    .and_then(|c| fs::write(&to, c))
+                {
                     Ok(()) => {
-                        self.state.lock().unwrap().retarget(&Node::Shared(n, k), Node::Path(to));
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .retarget(&Node::Shared(n, k), Node::Path(to));
                         reply.ok()
                     }
                     Err(e) => reply.error(errno(e)),
@@ -497,7 +587,8 @@ impl Filesystem for AgyFs {
             }
             (Node::Path(from), Node::Path(to)) => {
                 let flags = rustix::fs::RenameFlags::from_bits_retain(flags.bits());
-                match rustix::fs::renameat_with(rustix::fs::CWD, &from, rustix::fs::CWD, &to, flags) {
+                match rustix::fs::renameat_with(rustix::fs::CWD, &from, rustix::fs::CWD, &to, flags)
+                {
                     Ok(()) => {
                         self.state.lock().unwrap().rekey(&from, &to);
                         reply.ok()
@@ -511,15 +602,18 @@ impl Filesystem for AgyFs {
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+        let _gate = self.gate.read().unwrap();
         let node = match self.state.lock().unwrap().node(ino) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
         };
         match node {
-            Node::Shared(n, k) => match self.open_shared(req.pid(), n, k, flags.0 & libc::O_TRUNC != 0) {
-                Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
-                Err(e) => reply.error(e),
-            },
+            Node::Shared(n, k) => {
+                match self.open_shared(req.pid(), n, k, flags.0 & libc::O_TRUNC != 0) {
+                    Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
+                    Err(e) => reply.error(e),
+                }
+            }
             Node::Path(p) => {
                 let raw = flags.0 & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
                 match Self::open_path(&p, raw, 0) {
@@ -545,6 +639,7 @@ impl Filesystem for AgyFs {
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _gate = self.gate.read().unwrap();
         let st = self.state.lock().unwrap();
         match st.handles.get(&fh.0) {
             Some(Handle::File(f)) => {
@@ -581,6 +676,7 @@ impl Filesystem for AgyFs {
         _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _gate = self.gate.read().unwrap();
         let mut st = self.state.lock().unwrap();
         match st.handles.get_mut(&fh.0) {
             Some(Handle::File(f)) => match f.write_all_at(data, offset) {
@@ -600,7 +696,15 @@ impl Filesystem for AgyFs {
         }
     }
 
-    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        let _gate = self.gate.read().unwrap();
         reply.ok()
     }
 
@@ -614,15 +718,31 @@ impl Filesystem for AgyFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _gate = self.gate.read().unwrap();
         let handle = self.state.lock().unwrap().handles.remove(&fh.0);
-        if let Some(Handle::Shared { name, kind, buf, dirty: true, pid }) = handle
-            && let Err(e) = self.commit(pid, name, kind, &buf) {
-                return reply.error(e);
-            }
+        if let Some(Handle::Shared {
+            name,
+            kind,
+            buf,
+            dirty: true,
+            pid,
+        }) = handle
+            && let Err(e) = self.commit(pid, name, kind, &buf)
+        {
+            return reply.error(e);
+        }
         reply.ok()
     }
 
-    fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let _gate = self.gate.read().unwrap();
         let st = self.state.lock().unwrap();
         let r = match st.handles.get(&fh.0) {
             Some(Handle::File(f)) if datasync => f.sync_data(),
@@ -636,10 +756,19 @@ impl Filesystem for AgyFs {
     }
 
     fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let _gate = self.gate.read().unwrap();
         reply.opened(FileHandle(0), FopenFlags::empty())
     }
 
-    fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let _gate = self.gate.read().unwrap();
         let node = match self.state.lock().unwrap().node(ino) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -657,7 +786,11 @@ impl Filesystem for AgyFs {
                 if let Ok(rd) = fs::read_dir(&self.real) {
                     for e in rd.flatten() {
                         if e.file_type().is_ok_and(|t| t.is_dir()) && seen.insert(e.file_name()) {
-                            entries.push((e.file_name(), Node::Path(e.path()), FileType::Directory));
+                            entries.push((
+                                e.file_name(),
+                                Node::Path(e.path()),
+                                FileType::Directory,
+                            ));
                         }
                     }
                 }
@@ -698,11 +831,20 @@ impl Filesystem for AgyFs {
         reply.ok()
     }
 
-    fn releasedir(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+    fn releasedir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        let _gate = self.gate.read().unwrap();
         reply.ok()
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _gate = self.gate.read().unwrap();
         match rustix::fs::statvfs(&self.store) {
             Ok(s) => reply.statfs(
                 s.f_blocks,
@@ -719,6 +861,7 @@ impl Filesystem for AgyFs {
     }
 
     fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+        let _gate = self.gate.read().unwrap();
         reply.ok()
     }
 
@@ -734,6 +877,7 @@ impl Filesystem for AgyFs {
         _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
+        let _gate = self.gate.read().unwrap();
         let parent = match self.state.lock().unwrap().node(parent) {
             Ok(n) => n,
             Err(e) => return reply.error(e),
@@ -745,9 +889,10 @@ impl Filesystem for AgyFs {
         match node {
             Node::Shared(n, k) => {
                 if !self.shared.exists(n)
-                    && let Err(e) = crate::shared::write_atomic(&self.shared.path(n), b"") {
-                        return reply.error(errno(e));
-                    }
+                    && let Err(e) = crate::shared::write_atomic(&self.shared.path(n), b"")
+                {
+                    return reply.error(errno(e));
+                }
                 let fh = match self.open_shared(req.pid(), n, k, true) {
                     Ok(fh) => fh,
                     Err(e) => return reply.error(e),
@@ -756,7 +901,13 @@ impl Filesystem for AgyFs {
                 match self.attr(ino, &Node::Shared(n, k)) {
                     Ok((mut a, _)) => {
                         a.size = 0;
-                        reply.created(&NO_TTL, &a, GEN, FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO)
+                        reply.created(
+                            &NO_TTL,
+                            &a,
+                            GEN,
+                            FileHandle(fh),
+                            FopenFlags::FOPEN_DIRECT_IO,
+                        )
                     }
                     Err(e) => reply.error(e),
                 }
@@ -768,7 +919,13 @@ impl Filesystem for AgyFs {
                     let fh = st.add_handle(Handle::File(f));
                     drop(st);
                     match fs::symlink_metadata(&p) {
-                        Ok(m) => reply.created(&TTL, &attr_from_meta(ino, &m), GEN, FileHandle(fh), FopenFlags::empty()),
+                        Ok(m) => reply.created(
+                            &TTL,
+                            &attr_from_meta(ino, &m),
+                            GEN,
+                            FileHandle(fh),
+                            FopenFlags::empty(),
+                        ),
                         Err(e) => reply.error(errno(e)),
                     }
                 }
@@ -788,6 +945,7 @@ impl Filesystem for AgyFs {
         mode: i32,
         reply: ReplyEmpty,
     ) {
+        let _gate = self.gate.read().unwrap();
         let st = self.state.lock().unwrap();
         match st.handles.get(&fh.0) {
             Some(Handle::File(f)) => {

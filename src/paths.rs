@@ -29,10 +29,16 @@ impl Paths {
         let root = home.join(".agy-accounts");
         let runtime_base = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(format!("/tmp/agy-accounts-{}", rustix::process::getuid().as_raw())));
-        let runtime = runtime_base
-            .join("agy-accounts")
-            .join(format!("{:08x}", fnv1a(root.as_os_str().as_encoded_bytes())));
+            .unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "/tmp/agy-accounts-{}",
+                    rustix::process::getuid().as_raw()
+                ))
+            });
+        let runtime = runtime_base.join("agy-accounts").join(format!(
+            "{:08x}",
+            fnv1a(root.as_os_str().as_encoded_bytes())
+        ));
         Ok(Self {
             real: home.join(".gemini/antigravity-cli"),
             real_cfg: home.join(".config/antigravity"),
