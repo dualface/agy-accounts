@@ -1,11 +1,11 @@
-//! `agy-N`: register with the daemon, then run agy inside bwrap with the
+//! `agy-N`: register with the daemon, then run agy in a private mount namespace with the
 //! account's FUSE view mounted over `~/.gemini/antigravity-cli`.
 
+use rustix::fs::{Mode, OFlags, openat};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs::File;
 use std::io::BufReader;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -31,18 +31,20 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     if let Some(s) = connect(paths) {
         return Ok(s);
     }
+    if env::var_os("AGY_ACCOUNTS_NO_AUTOSTART").is_some() {
+        bail!("daemon unavailable and autostart disabled");
+    }
     if env::var_os(ACCOUNT_ENV).is_some() {
         bail!("daemon is not reachable and cannot be started from inside an agy-accounts session");
     }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&paths.root)?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(paths.log())?;
+    crate::home::validate(&paths.home)?;
+    let root = crate::setup::private_root(paths)?;
+    let log = File::from(openat(
+        &root,
+        "daemon.log",
+        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?);
     let exe = env::current_exe().context("locate own executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
@@ -113,39 +115,29 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
             cur.to_string_lossy()
         );
     }
-    let bwrap = find_in_path("bwrap").ok_or_else(|| anyhow!("bwrap not found in PATH"))?;
+    crate::home::validate(&paths.home)?;
+    crate::setup::preflight(paths, account)?;
+    let helper = format!(
+        "/usr/local/libexec/agy-mount-{}",
+        rustix::process::getuid().as_raw()
+    );
     let agy = agy_binary(paths)?;
     let cwd = env::current_dir().context("current directory")?;
-
-    let (writer, reader, mountpoint) = register(paths, account, &cwd)?;
-
-    let ap = paths.account(account);
-    let mut cmd = Command::new(bwrap);
-    cmd.args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]);
-    bind(&mut cmd, &mountpoint, &paths.real);
-    bind(&mut cmd, &ap.cfg, &paths.real_cfg);
-    let mut dirs: Vec<PathBuf> = fs::read_dir(&paths.real)?
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
-    dirs.sort();
-    for d in &dirs {
-        bind(&mut cmd, d, d);
-    }
+    let (writer, reader) = register(paths, account, &cwd)?;
+    let mut cmd = Command::new(&helper);
     let trust = serde_json::json!({ "trustedWorkspaces": trusted_workspaces(&cwd) }).to_string();
-    cmd.arg("--die-with-parent")
-        .arg("--chdir")
-        .arg(&cwd)
-        .args(["--setenv", ACCOUNT_ENV, &account.to_string()])
-        .arg("--")
+    cmd.env(ACCOUNT_ENV, account.to_string())
+        .arg(account.to_string())
+        .arg(std::process::id().to_string())
         .arg(&agy)
         .arg("--dangerously-skip-permissions")
         .arg("--settings")
         .arg(trust)
         .args(&agy_args);
 
-    let mut child = cmd.spawn().context("start bwrap")?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("start {helper} (run make install)"))?;
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
         libc::signal(libc::SIGQUIT, libc::SIG_IGN);
@@ -158,7 +150,7 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
-type Registration = (UnixStream, BufReader<UnixStream>, PathBuf);
+type Registration = (UnixStream, BufReader<UnixStream>);
 
 /// Register this instance. A connection dropped before the reply (the daemon
 /// was handing over or exiting) is retried with a fresh connection.
@@ -184,7 +176,7 @@ fn register(paths: &Paths, account: u32, cwd: &Path) -> Result<Registration> {
                     if Path::new(&mountpoint) != expected {
                         bail!("daemon returned unexpected mountpoint {mountpoint}");
                     }
-                    Ok(Some((writer, reader, expected)))
+                    Ok(Some((writer, reader)))
                 }
                 Ok(Some(Response::Error { message })) => bail!("daemon: {message}"),
                 Ok(Some(other)) => bail!("unexpected daemon reply: {other:?}"),
@@ -202,10 +194,6 @@ fn register(paths: &Paths, account: u32, cwd: &Path) -> Result<Registration> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-}
-
-fn bind(cmd: &mut Command, src: &Path, dst: &Path) {
-    cmd.arg("--bind").arg(src).arg(dst);
 }
 
 pub fn account_from_argv0(argv0: &OsStr) -> Option<u32> {

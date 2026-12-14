@@ -2,6 +2,7 @@ mod alias;
 mod daemon;
 mod fs;
 mod handover;
+mod home;
 mod launcher;
 mod merge;
 mod paths;
@@ -44,7 +45,7 @@ under ~/.gemini/antigravity-cli (conversations, brain, settings, plugins,
 history, caches) is shared with the host and with every other account.
 
 A per-user daemon mounts a FUSE view of ~/.gemini/antigravity-cli for each
-account with running instances; agy runs inside a bwrap mount namespace that
+account with running instances; agy runs inside a private mount namespace that
 sees that view. Shared files such as settings.json are served from the shared
 copy and every write is merged back: only the keys the writing instance
 changed are applied, so concurrent instances never overwrite each other with

@@ -2,7 +2,7 @@
 //!
 //! Top-level names are routed:
 //!   - shared files (settings.json, ...) are served by [`Shared`] and merged on write;
-//!   - directories live in the real shared dir (most are bind-mounted over by bwrap);
+//!   - directories live in the real shared dir (most are bind-mounted over by agy-mount);
 //!   - every other file (token, caches, temp files) lives in the account's store.
 //!
 //! Anything below a directory is plain passthrough to its backing path.

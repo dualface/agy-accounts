@@ -74,6 +74,7 @@ pub(crate) fn fuse_config(account: u32) -> Config {
 }
 
 pub fn run(paths: Paths) -> Result<()> {
+    crate::home::validate(&paths.home)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -149,11 +150,13 @@ impl Daemon {
             Request::Register { account, pid, cwd } => {
                 let registered = {
                     let _g = self.setup_lock.lock().unwrap();
-                    if !self.mounts.lock().unwrap().contains_key(&account) {
-                        clear_stale_mount(&self.paths.account(account).mnt);
-                    }
-                    match setup::prepare(&self.paths, account)
-                        .and_then(|()| self.ensure_mount(account))
+                    let active = self.mounts.lock().unwrap().contains_key(&account);
+                    match setup::prepare(&self.paths, account, |mnt| {
+                        if !active {
+                            clear_stale_mount(mnt);
+                        }
+                    })
+                    .and_then(|()| self.ensure_mount(account))
                     {
                         Err(e) => Err(e),
                         Ok(()) => {
