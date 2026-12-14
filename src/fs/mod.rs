@@ -32,13 +32,34 @@ use self::attr::{Access, attr_from_meta, timespec};
 pub(crate) use self::state::{Handle, Node, SharedHandle, State};
 use crate::log;
 use crate::shared::{Kind, Shared, shared_kind};
+use crate::usage::UNIFIED_SESSION_FILE;
 
 const TTL: Duration = Duration::from_secs(1);
 const NO_TTL: Duration = Duration::ZERO;
 const GEN: Generation = Generation(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsMode {
+    /// View of `~/.gemini/antigravity-cli`: shared files merged via `Shared`,
+    /// subdirectories in `real`, all other top-level files in `store`.
+    Cli,
+    /// View of `~/.gemini`: everything passes through to `real`, except
+    /// `antigravity-unified-session` (and temp files named after it), which
+    /// live in `store`.
+    Gemini,
+}
+
+fn is_isolated_gemini_entry(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        s == UNIFIED_SESSION_FILE
+            || s.starts_with("antigravity-unified-session.")
+            || s.starts_with(".antigravity-unified-session")
+    })
+}
+
 pub struct AgyFs {
     account: u32,
+    mode: FsMode,
     real: PathBuf,
     store: PathBuf,
     shared: Arc<Shared>,
@@ -62,10 +83,31 @@ impl AgyFs {
         shared: Arc<Shared>,
         gate: Arc<RwLock<()>>,
     ) -> Self {
+        Self::new_with_mode(account, FsMode::Cli, real, store, shared, gate)
+    }
+
+    pub fn new_gemini(
+        account: u32,
+        real: PathBuf,
+        store: PathBuf,
+        shared: Arc<Shared>,
+        gate: Arc<RwLock<()>>,
+    ) -> Self {
+        Self::new_with_mode(account, FsMode::Gemini, real, store, shared, gate)
+    }
+
+    fn new_with_mode(
+        account: u32,
+        mode: FsMode,
+        real: PathBuf,
+        store: PathBuf,
+        shared: Arc<Shared>,
+        gate: Arc<RwLock<()>>,
+    ) -> Self {
         let mut state = State::default();
         let root = state.ino(Node::Root);
         debug_assert_eq!(root, INodeNo::ROOT.0);
-        Self::with_state(account, real, store, shared, gate, state)
+        Self::with_mode_state(account, mode, real, store, shared, gate, state)
     }
 
     pub(crate) fn with_state(
@@ -76,8 +118,32 @@ impl AgyFs {
         gate: Arc<RwLock<()>>,
         state: State,
     ) -> Self {
+        Self::with_mode_state(account, FsMode::Cli, real, store, shared, gate, state)
+    }
+
+    pub(crate) fn with_gemini_state(
+        account: u32,
+        real: PathBuf,
+        store: PathBuf,
+        shared: Arc<Shared>,
+        gate: Arc<RwLock<()>>,
+        state: State,
+    ) -> Self {
+        Self::with_mode_state(account, FsMode::Gemini, real, store, shared, gate, state)
+    }
+
+    fn with_mode_state(
+        account: u32,
+        mode: FsMode,
+        real: PathBuf,
+        store: PathBuf,
+        shared: Arc<Shared>,
+        gate: Arc<RwLock<()>>,
+        state: State,
+    ) -> Self {
         Self {
             account,
+            mode,
             real,
             store,
             shared,
@@ -96,17 +162,26 @@ impl AgyFs {
 
     fn child(&self, parent: &Node, name: &OsStr) -> Result<Node, Errno> {
         match parent {
-            Node::Root => {
-                if let Some((n, k)) = name.to_str().and_then(shared_kind) {
-                    return Ok(Node::Shared(n, k));
+            Node::Root => match self.mode {
+                FsMode::Cli => {
+                    if let Some((n, k)) = name.to_str().and_then(shared_kind) {
+                        return Ok(Node::Shared(n, k));
+                    }
+                    let real = self.real.join(name);
+                    if fs::symlink_metadata(&real).is_ok_and(|m| m.is_dir()) {
+                        Ok(Node::Path(real))
+                    } else {
+                        Ok(Node::Path(self.store.join(name)))
+                    }
                 }
-                let real = self.real.join(name);
-                if fs::symlink_metadata(&real).is_ok_and(|m| m.is_dir()) {
-                    Ok(Node::Path(real))
-                } else {
-                    Ok(Node::Path(self.store.join(name)))
+                FsMode::Gemini => {
+                    if is_isolated_gemini_entry(name) {
+                        Ok(Node::Path(self.store.join(name)))
+                    } else {
+                        Ok(Node::Path(self.real.join(name)))
+                    }
                 }
-            }
+            },
             Node::Path(p) => Ok(Node::Path(p.join(name))),
             Node::Shared(..) => Err(Errno::ENOTDIR),
         }
@@ -115,7 +190,11 @@ impl AgyFs {
     fn attr(&self, ino: u64, node: &Node) -> Result<(FileAttr, Duration), Errno> {
         match node {
             Node::Root => {
-                let m = fs::metadata(&self.store).map_err(errno)?;
+                let root_dir = match self.mode {
+                    FsMode::Cli => &self.store,
+                    FsMode::Gemini => &self.real,
+                };
+                let m = fs::metadata(root_dir).map_err(errno)?;
                 let mut a = attr_from_meta(ino, &m);
                 a.kind = FileType::Directory;
                 Ok((a, TTL))
@@ -418,7 +497,13 @@ impl Filesystem for AgyFs {
             Err(e) => return reply.error(e),
         };
         let path = match &parent {
-            Node::Root if name.to_str().and_then(shared_kind).is_none() => self.real.join(name),
+            Node::Root => match self.mode {
+                FsMode::Cli if name.to_str().and_then(shared_kind).is_none() => {
+                    self.real.join(name)
+                }
+                FsMode::Gemini if !is_isolated_gemini_entry(name) => self.real.join(name),
+                _ => return reply.error(Errno::EACCES),
+            },
             Node::Path(p) => p.join(name),
             _ => return reply.error(Errno::EACCES),
         };
@@ -493,7 +578,8 @@ impl Filesystem for AgyFs {
             let src = self.child(&p, name)?;
             let mut dst = self.child(&np, newname)?;
             // A directory renamed at the top level stays in the shared dir.
-            if let (Node::Root, Node::Path(from), Node::Path(_)) = (&np, &src, &dst)
+            if self.mode == FsMode::Cli
+                && let (Node::Root, Node::Path(from), Node::Path(_)) = (&np, &src, &dst)
                 && fs::symlink_metadata(from).is_ok_and(|m| m.is_dir())
             {
                 dst = Node::Path(self.real.join(newname));
@@ -741,33 +827,59 @@ impl Filesystem for AgyFs {
         };
         let mut entries: Vec<(OsString, Node, FileType)> = Vec::new();
         match &node {
-            Node::Root => {
-                for (n, k) in crate::shared::SHARED_FILES {
-                    if self.shared.exists(n) {
-                        entries.push((n.into(), Node::Shared(n, k), FileType::RegularFile));
+            Node::Root => match self.mode {
+                FsMode::Cli => {
+                    for (n, k) in crate::shared::SHARED_FILES {
+                        if self.shared.exists(n) {
+                            entries.push((n.into(), Node::Shared(n, k), FileType::RegularFile));
+                        }
                     }
-                }
-                let mut seen: HashSet<OsString> = entries.iter().map(|e| e.0.clone()).collect();
-                if let Ok(rd) = fs::read_dir(&self.real) {
-                    for e in rd.flatten() {
-                        if e.file_type().is_ok_and(|t| t.is_dir()) && seen.insert(e.file_name()) {
-                            entries.push((
-                                e.file_name(),
-                                Node::Path(e.path()),
-                                FileType::Directory,
-                            ));
+                    let mut seen: HashSet<OsString> =
+                        entries.iter().map(|e| e.0.clone()).collect();
+                    if let Ok(rd) = fs::read_dir(&self.real) {
+                        for e in rd.flatten() {
+                            if e.file_type().is_ok_and(|t| t.is_dir())
+                                && seen.insert(e.file_name())
+                            {
+                                entries.push((
+                                    e.file_name(),
+                                    Node::Path(e.path()),
+                                    FileType::Directory,
+                                ));
+                            }
+                        }
+                    }
+                    if let Ok(rd) = fs::read_dir(&self.store) {
+                        for e in rd.flatten() {
+                            if seen.insert(e.file_name()) {
+                                let t = dirent_type(&e);
+                                entries.push((e.file_name(), Node::Path(e.path()), t));
+                            }
                         }
                     }
                 }
-                if let Ok(rd) = fs::read_dir(&self.store) {
-                    for e in rd.flatten() {
-                        if seen.insert(e.file_name()) {
-                            let t = dirent_type(&e);
-                            entries.push((e.file_name(), Node::Path(e.path()), t));
+                FsMode::Gemini => {
+                    let mut seen: HashSet<OsString> = HashSet::new();
+                    if let Ok(rd) = fs::read_dir(&self.real) {
+                        for e in rd.flatten() {
+                            let name = e.file_name();
+                            if !is_isolated_gemini_entry(&name) && seen.insert(name.clone()) {
+                                let t = dirent_type(&e);
+                                entries.push((name, Node::Path(e.path()), t));
+                            }
+                        }
+                    }
+                    if let Ok(rd) = fs::read_dir(&self.store) {
+                        for e in rd.flatten() {
+                            let name = e.file_name();
+                            if is_isolated_gemini_entry(&name) && seen.insert(name.clone()) {
+                                let t = dirent_type(&e);
+                                entries.push((name, Node::Path(e.path()), t));
+                            }
                         }
                     }
                 }
-            }
+            },
             Node::Path(p) => match fs::read_dir(p) {
                 Ok(rd) => {
                     for e in rd.flatten() {

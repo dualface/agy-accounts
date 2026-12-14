@@ -23,6 +23,7 @@ install-helper:
 uninstall-helper:
 	sudo rm -f "$(MOUNT_HELPER)"
 
-install: install-helper
+install:
 	cargo install --path . --bin agy-accounts --locked --force --root $(PREFIX)
 	$(PREFIX)/bin/agy-accounts link --count $(ACCOUNTS) --dir $(PREFIX)/bin
+	$(MAKE) install-helper

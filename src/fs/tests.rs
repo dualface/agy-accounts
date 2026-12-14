@@ -76,3 +76,49 @@ fn access_flags_are_decoded() {
     let b = Access::of(libc::O_RDWR | libc::O_TRUNC);
     assert!(b.readable && b.trunc && !b.append);
 }
+
+#[test]
+fn gemini_mode_isolates_only_unified_session_entries() {
+    let dir = std::env::temp_dir().join(format!("agy-fs-gemini-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let real = dir.join("real");
+    let store = dir.join("store");
+    fs::create_dir_all(&real).unwrap();
+    fs::create_dir_all(&store).unwrap();
+    let shared = Arc::new(Shared::new(real.join("antigravity-cli")));
+    let gate = Arc::new(RwLock::new(()));
+    let fs_view = AgyFs::new_gemini(4, real.clone(), store.clone(), shared, gate);
+
+    assert_eq!(
+        fs_view
+            .child(&Node::Root, OsStr::new(UNIFIED_SESSION_FILE))
+            .unwrap(),
+        Node::Path(store.join(UNIFIED_SESSION_FILE))
+    );
+    assert_eq!(
+        fs_view
+            .child(&Node::Root, OsStr::new("antigravity-unified-session.tmp"))
+            .unwrap(),
+        Node::Path(store.join("antigravity-unified-session.tmp"))
+    );
+    assert_eq!(
+        fs_view
+            .child(&Node::Root, OsStr::new(".antigravity-unified-session.123"))
+            .unwrap(),
+        Node::Path(store.join(".antigravity-unified-session.123"))
+    );
+    assert_eq!(
+        fs_view
+            .child(&Node::Root, OsStr::new("settings.json"))
+            .unwrap(),
+        Node::Path(real.join("settings.json"))
+    );
+    assert_eq!(
+        fs_view
+            .child(&Node::Root, OsStr::new("antigravity-cli"))
+            .unwrap(),
+        Node::Path(real.join("antigravity-cli"))
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}

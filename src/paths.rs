@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub home: PathBuf,
+    pub real_gemini: PathBuf,
     pub real: PathBuf,
     pub real_cfg: PathBuf,
     pub root: PathBuf,
@@ -18,6 +19,8 @@ pub struct AccountPaths {
     pub store: PathBuf,
     pub cfg: PathBuf,
     pub mnt: PathBuf,
+    pub gemini: PathBuf,
+    pub gemini_mnt: PathBuf,
 }
 
 impl Paths {
@@ -37,6 +40,7 @@ impl Paths {
             None => root.join("run"),
         };
         Ok(Self {
+            real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
             real_cfg: home.join(".config/antigravity"),
             root,
@@ -51,6 +55,8 @@ impl Paths {
             store: dir.join("store"),
             cfg: dir.join("config-antigravity"),
             mnt: dir.join("mnt"),
+            gemini: dir.join("gemini"),
+            gemini_mnt: dir.join("gemini-mnt"),
             dir,
         }
     }

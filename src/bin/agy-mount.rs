@@ -59,6 +59,28 @@ fn is_shared_dir(real: &OwnedFd, name: &CStr) -> Result<bool> {
     }
 }
 
+fn bind_shared_subdirs(real: &OwnedFd, view: &OwnedFd, skip: Option<&CStr>) -> Result<()> {
+    for entry in fs::Dir::new(fs::openat(
+        real,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." || skip == Some(name) {
+            continue;
+        }
+        if !is_shared_dir(real, name)? {
+            continue;
+        }
+        let path = Path::new(OsStr::from_bytes(name.to_bytes()));
+        bind(&directory(real, path)?, &directory(view, path)?)
+            .with_context(|| format!("bind shared directory {path:?}"))?;
+    }
+    Ok(())
+}
+
 fn mount_account(home: &OwnedFd, account: u32) -> Result<()> {
     let base = directory(home, Path::new(&format!(".agy-accounts/{account}")))?;
     let view = directory(&base, Path::new("mnt"))?;
@@ -66,32 +88,28 @@ fn mount_account(home: &OwnedFd, account: u32) -> Result<()> {
         fs::fstatfs(&view)?.f_type == libc::FUSE_SUPER_MAGIC as _,
         "account FUSE mount missing"
     );
+    let gemini_view = directory(&base, Path::new("gemini-mnt"))?;
+    ensure!(
+        fs::fstatfs(&gemini_view)?.f_type == libc::FUSE_SUPER_MAGIC as _,
+        "account gemini FUSE mount missing"
+    );
     let cfg = directory(&base, Path::new("config-antigravity"))?;
-    let real = directory(home, Path::new(".gemini/antigravity-cli"))?;
+    let real_gemini = directory(home, Path::new(".gemini"))?;
+    let real_cli = directory(&real_gemini, Path::new("antigravity-cli"))?;
     let config = directory(home, Path::new(".config/antigravity"))?;
 
-    // Attach shared directories to the private FUSE mount before cloning
+    // Attach shared directories to the private FUSE mounts before cloning
     // the entire tree. Both ends stay pinned even if a name is replaced.
-    for entry in fs::Dir::new(fs::openat(
-        &real,
-        ".",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == c"." || name == c".." {
-            continue;
-        }
-        if !is_shared_dir(&real, name)? {
-            continue;
-        }
-        let path = Path::new(OsStr::from_bytes(name.to_bytes()));
-        bind(&directory(&real, path)?, &directory(&view, path)?)
-            .with_context(|| format!("bind shared directory {path:?}"))?;
-    }
+    bind_shared_subdirs(&real_cli, &view, None)?;
+    bind_shared_subdirs(&real_gemini, &gemini_view, Some(c"antigravity-cli"))?;
+    bind(
+        &view,
+        &directory(&gemini_view, Path::new("antigravity-cli"))?,
+    )
+    .context("bind account CLI FUSE view")?;
+
     bind(&cfg, &config).context("bind account config")?;
-    bind(&view, &real).context("bind account FUSE view")
+    bind(&gemini_view, &real_gemini).context("bind account gemini FUSE view")
 }
 
 fn main() -> Result<()> {

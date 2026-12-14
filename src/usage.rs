@@ -36,6 +36,12 @@ const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
 const LATEST: &str = "usage.json";
 const HISTORY: &str = "usage-history.jsonl";
 const POLL_LOG: &str = "usage-poll.log";
+pub const OAUTH_TOKEN_FILES: [&str; 2] = [
+    "antigravity-oauth-token",
+    "antigravity-oauth-token-unified",
+];
+pub const UNIFIED_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
+pub const UNIFIED_SESSION_FILE: &str = "antigravity-unified-session";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Bucket {
@@ -66,6 +72,12 @@ pub struct Record {
     pub groups: Vec<Group>,
 }
 
+pub fn has_oauth_token(store: &Path) -> bool {
+    OAUTH_TOKEN_FILES
+        .iter()
+        .any(|name| store.join(name).is_file())
+}
+
 /// Accounts that have logged in at least once.
 pub fn accounts(paths: &Paths) -> Vec<u32> {
     let mut v: Vec<u32> = fs::read_dir(&paths.root)
@@ -73,14 +85,7 @@ pub fn accounts(paths: &Paths) -> Vec<u32> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|n| {
-            *n > 0
-                && paths
-                    .account(*n)
-                    .store
-                    .join("antigravity-oauth-token")
-                    .is_file()
-        })
+        .filter(|n| *n > 0 && has_oauth_token(&paths.account(*n).store))
         .collect();
     v.sort_unstable();
     v
@@ -256,6 +261,9 @@ fn trim_history(path: &Path) -> Result<()> {
 }
 
 fn last_round_start(paths: &Paths, accounts: &[u32]) -> Option<i64> {
+    if accounts.iter().any(|a| load(paths, *a).is_none()) {
+        return None;
+    }
     accounts
         .iter()
         .filter_map(|a| load(paths, *a)?.polled_at.parse::<Timestamp>().ok())
@@ -555,5 +563,34 @@ mod tests {
     #[test]
     fn first_error_line_strips_prefix() {
         assert_eq!(first_error_line("\nError: timed out\nmore"), "timed out");
+    }
+
+    #[test]
+    fn accounts_recognizes_legacy_and_unified_oauth_tokens() {
+        let home = std::env::temp_dir().join(format!("agy-usage-accounts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let paths = Paths {
+            real_gemini: home.join(".gemini"),
+            real: home.join(".gemini/antigravity-cli"),
+            real_cfg: home.join(".config/antigravity"),
+            root: home.join(".agy-accounts"),
+            runtime: home.join("run"),
+            home: home.clone(),
+        };
+        fs::create_dir_all(paths.account(1).store).unwrap();
+        fs::create_dir_all(paths.account(2).store).unwrap();
+        fs::create_dir_all(paths.account(3).store).unwrap();
+        fs::write(paths.account(1).store.join("antigravity-oauth-token"), "a").unwrap();
+        fs::write(paths.account(3).store.join(UNIFIED_TOKEN_FILE), "b").unwrap();
+
+        assert_eq!(accounts(&paths), vec![1, 3]);
+        assert_eq!(last_round_start(&paths, &[1, 3]), None);
+
+        record(&paths, 1, Ok(Vec::new())).unwrap();
+        assert_eq!(last_round_start(&paths, &[1, 3]), None);
+        record(&paths, 3, Ok(Vec::new())).unwrap();
+        assert!(last_round_start(&paths, &[1, 3]).is_some());
+
+        fs::remove_dir_all(&home).unwrap();
     }
 }

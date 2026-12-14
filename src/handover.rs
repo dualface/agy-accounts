@@ -28,7 +28,7 @@ use rustix::fs::inotify;
 use rustix::io::FdFlags;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Daemon, Mount, fuse_config};
+use crate::daemon::{Daemon, FuseMount, Mount, fuse_config, fuse_config_gemini};
 use crate::fs::{AgyFs, Handle, Node, SharedHandle, State};
 use crate::log;
 use crate::paths::Paths;
@@ -47,6 +47,8 @@ struct Snapshot {
     listener_fd: RawFd,
     lock_fd: RawFd,
     mounts: Vec<MountSnap>,
+    #[serde(default)]
+    gemini_mounts: Vec<MountSnap>,
     registry: RegistrySnap,
     conns: Vec<(u64, RawFd)>,
 }
@@ -280,18 +282,25 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
 
     let mut fds = vec![d.listener_fd, d.lock_fd.as_raw_fd()];
     let mut mount_snaps = Vec::new();
+    let mut gemini_snaps = Vec::new();
     for (account, m) in mounts.iter() {
-        let st = m.state.lock().unwrap();
-        fds.push(m.fuse_fd.as_raw_fd());
-        let (v, neg, caps) = m.negotiated;
-        mount_snaps.push(MountSnap {
-            account: *account,
-            fuse_fd: m.fuse_fd.as_raw_fd(),
-            proto: (v.0, v.1),
-            negotiated: neg.bits(),
-            capabilities: caps.bits(),
-            fs: snap_state(&st, &mut fds),
-        });
+        let mut push_snap = |fm: &FuseMount, out: &mut Vec<MountSnap>| {
+            let st = fm.state.lock().unwrap();
+            fds.push(fm.fuse_fd.as_raw_fd());
+            let (v, neg, caps) = fm.negotiated;
+            out.push(MountSnap {
+                account: *account,
+                fuse_fd: fm.fuse_fd.as_raw_fd(),
+                proto: (v.0, v.1),
+                negotiated: neg.bits(),
+                capabilities: caps.bits(),
+                fs: snap_state(&st, &mut fds),
+            });
+        };
+        push_snap(&m.cli, &mut mount_snaps);
+        if let Some(gemini) = &m.gemini {
+            push_snap(gemini, &mut gemini_snaps);
+        }
     }
     let conns: Vec<(u64, RawFd)> = conns_guard.iter().map(|(k, v)| (*k, *v)).collect();
     fds.extend(conns.iter().map(|c| c.1));
@@ -301,6 +310,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
         listener_fd: d.listener_fd,
         lock_fd: d.lock_fd.as_raw_fd(),
         mounts: mount_snaps,
+        gemini_mounts: gemini_snaps,
         registry: d.shared.snapshot(),
         conns,
     };
@@ -391,7 +401,7 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         bail!("unsupported handover state v{}", snap.version);
     }
     let mut all_fds = vec![snap.listener_fd, snap.lock_fd];
-    for m in &snap.mounts {
+    for m in snap.mounts.iter().chain(snap.gemini_mounts.iter()) {
         all_fds.push(m.fuse_fd);
         all_fds.extend(m.fs.handles.iter().filter_map(|(_, h)| match h {
             HandleSnap::File(fd) => Some(*fd),
@@ -408,6 +418,42 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
     let shared = Arc::new(Shared::restore(paths.real.clone(), snap.registry));
     let gate = Arc::new(RwLock::new(()));
     let mut mounts = HashMap::new();
+    let resume_fuse = |fs: AgyFs,
+                       account: u32,
+                       fuse_fd: RawFd,
+                       proto: (u32, u32),
+                       negotiated: u64,
+                       capabilities: u64,
+                       config: fuser::Config|
+     -> Result<FuseMount> {
+        let state = fs.state_handle();
+        let fuse = unsafe { OwnedFd::from_raw_fd(fuse_fd) };
+        let keep = rustix::io::fcntl_dupfd_cloexec(&fuse, 0)?;
+        // Re-queue requests the old process read but never answered, before
+        // any new reader starts, so nothing read from now on is replayed.
+        notify_resend(fuse.as_fd());
+        let version = Version(proto.0, proto.1);
+        let negotiated = InitFlags::from_bits_retain(negotiated);
+        let caps = InitFlags::from_bits_retain(capabilities);
+        let session = Session::resume_fd(
+            fs,
+            fuse,
+            SessionACL::Owner,
+            config,
+            version,
+            negotiated,
+            caps,
+        )
+        .spawn()
+        .with_context(|| format!("resume account {account}"))?;
+        Ok(FuseMount {
+            session: Some(session),
+            fuse_fd: keep,
+            negotiated: (version, negotiated, caps),
+            state,
+            resumed: true,
+        })
+    };
     for m in snap.mounts {
         let ap = paths.account(m.account);
         let fs = AgyFs::with_state(
@@ -418,37 +464,46 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
             Arc::clone(&gate),
             restore_state(m.account, m.fs),
         );
-        let state = fs.state_handle();
-        let fuse = unsafe { OwnedFd::from_raw_fd(m.fuse_fd) };
-        let keep = rustix::io::fcntl_dupfd_cloexec(&fuse, 0)?;
-        // Re-queue requests the old process read but never answered, before
-        // any new reader starts, so nothing read from now on is replayed.
-        notify_resend(fuse.as_fd());
-        let version = Version(m.proto.0, m.proto.1);
-        let negotiated = InitFlags::from_bits_retain(m.negotiated);
-        let caps = InitFlags::from_bits_retain(m.capabilities);
-        let session = Session::resume_fd(
+        let cli = resume_fuse(
             fs,
-            fuse,
-            SessionACL::Owner,
+            m.account,
+            m.fuse_fd,
+            m.proto,
+            m.negotiated,
+            m.capabilities,
             fuse_config(m.account),
-            version,
-            negotiated,
-            caps,
-        )
-        .spawn()
-        .with_context(|| format!("resume account {}", m.account))?;
+        )?;
         mounts.insert(
             m.account,
             Mount {
-                session: Some(session),
-                fuse_fd: keep,
-                negotiated: (version, negotiated, caps),
-                state,
-                resumed: true,
+                cli,
+                gemini: None,
                 idle_since: None,
             },
         );
+    }
+    for m in snap.gemini_mounts {
+        let ap = paths.account(m.account);
+        let fs = AgyFs::with_gemini_state(
+            m.account,
+            paths.real_gemini.clone(),
+            ap.gemini.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&gate),
+            restore_state(m.account, m.fs),
+        );
+        let gemini = resume_fuse(
+            fs,
+            m.account,
+            m.fuse_fd,
+            m.proto,
+            m.negotiated,
+            m.capabilities,
+            fuse_config_gemini(m.account),
+        )?;
+        if let Some(entry) = mounts.get_mut(&m.account) {
+            entry.gemini = Some(gemini);
+        }
     }
 
     let daemon = Arc::new(Daemon {

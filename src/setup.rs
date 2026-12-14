@@ -49,21 +49,25 @@ pub fn preflight(paths: &Paths, n: u32) -> Result<()> {
         &ap.store,
         &ap.cfg,
         &ap.mnt,
+        &ap.gemini,
+        &ap.gemini_mnt,
+        &paths.real_gemini,
         &paths.real,
         &paths.real_cfg,
         &ap.dir.join("antigravity-cli"),
         &ap.dir.join("base"),
         &paths.root.join("shared"),
     ] {
+        let is_fuse_mnt = path == &ap.mnt || path == &ap.gemini_mnt;
         match open_dir(path) {
             Ok(fd) => {
-                if path == &ap.mnt && matches!(sys::fstat(&fd), Err(Errno::NOTCONN)) {
+                if is_fuse_mnt && matches!(sys::fstat(&fd), Err(Errno::NOTCONN)) {
                     continue;
                 }
                 check_owner(&fd, path)?;
             }
             Err(Errno::NOENT) => (),
-            Err(Errno::NOTCONN) if path == &ap.mnt => (),
+            Err(Errno::NOTCONN) if is_fuse_mnt => (),
             Err(e) => return Err(e).with_context(|| format!("check {}", path.display())),
         }
     }
@@ -112,15 +116,19 @@ fn pinned(fd: &OwnedFd) -> std::path::PathBuf {
     format!("/proc/self/fd/{}", fd.as_raw_fd()).into()
 }
 
-pub fn prepare(paths: &Paths, n: u32, clear_stale: impl FnOnce(&Path)) -> Result<()> {
+pub fn prepare(paths: &Paths, n: u32, mut clear_stale: impl FnMut(&Path)) -> Result<()> {
     preflight(paths, n)?;
     let ap = paths.account(n);
     clear_stale(&ap.mnt);
+    clear_stale(&ap.gemini_mnt);
     let root = private_root(paths)?;
     let account = ensure_dir(&ap.dir, true)?;
     let store = ensure_dir(&ap.store, true)?;
     ensure_dir(&ap.cfg, true)?;
     ensure_dir(&ap.mnt, false)?;
+    let gemini = ensure_dir(&ap.gemini, true)?;
+    ensure_dir(&ap.gemini_mnt, false)?;
+    ensure_dir(&paths.real_gemini, false)?;
     let real = ensure_dir(&paths.real, false)?;
     ensure_dir(&paths.real_cfg, false)?;
 
@@ -133,6 +141,21 @@ pub fn prepare(paths: &Paths, n: u32, clear_stale: impl FnOnce(&Path)) -> Result
         &real_path,
         n,
     )?;
+
+    // Accounts that already logged in via unified OAuth need the per-account
+    // session marker so agy keeps reading their unified token once ~/.gemini
+    // is isolated from the host.
+    let unified_token = store_path.join(crate::usage::UNIFIED_TOKEN_FILE);
+    let unified_marker = pinned(&gemini).join(crate::usage::UNIFIED_SESSION_FILE);
+    if unified_token.symlink_metadata().is_ok_and(|m| m.is_file()) && !unified_marker.try_exists()?
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&unified_marker)
+            .with_context(|| format!("seed {}", crate::usage::UNIFIED_SESSION_FILE))?;
+    }
 
     for f in SEED_FILES {
         let dst = store_path.join(f);
@@ -230,6 +253,7 @@ mod tests {
         let paths = Paths {
             root: home.join(".agy-accounts"),
             runtime: home.join("run"),
+            real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
             real_cfg: home.join(".config/antigravity"),
             home: home.clone(),
@@ -269,6 +293,19 @@ mod tests {
             fs::metadata(&ap.cfg).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        assert_eq!(
+            fs::metadata(&ap.gemini).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!ap.gemini.join(crate::usage::UNIFIED_SESSION_FILE).exists());
+
+        // An account with a unified OAuth token gets its per-account session marker.
+        let ap2 = paths.account(2);
+        fs::create_dir_all(&ap2.store).unwrap();
+        fs::write(ap2.store.join(crate::usage::UNIFIED_TOKEN_FILE), "tok").unwrap();
+        prepare(&paths, 2, |_| ()).unwrap();
+        assert!(ap2.gemini.join(crate::usage::UNIFIED_SESSION_FILE).is_file());
+
         fs::remove_dir_all(home).unwrap();
     }
 }

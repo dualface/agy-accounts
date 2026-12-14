@@ -85,6 +85,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let root = home.join(".agy-accounts");
         Paths {
+            real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
             real_cfg: home.join(".config/antigravity"),
             runtime: root.join("run"),

@@ -12,7 +12,8 @@ if not __debug__:
     sys.exit("mount tests require Python assertions (disable -O and PYTHONOPTIMIZE)")
 
 home = Path.home()
-real = home / ".gemini/antigravity-cli"
+gemini = home / ".gemini"
+real = gemini / "antigravity-cli"
 config = home / ".config/antigravity"
 exe = Path(os.environ.get("AGY_ACCOUNTS_BIN", "target/release/agy-accounts")).resolve()
 
@@ -27,8 +28,12 @@ def probe():
     assert str(os.getgroups()) == os.environ["ORIGINAL_GROUPS"]
     assert str(os.getuid()) == os.environ["ORIGINAL_UID"]
     assert str(os.isatty(0)) == os.environ["ORIGINAL_TTY"]
+    assert gemini.samefile(base / "gemini-mnt")
     assert real.samefile(base / "mnt")
     assert config.samefile(base / "config-antigravity")
+    assert (gemini / "antigravity-unified-session").exists() == (
+        base / "gemini/antigravity-unified-session"
+    ).exists()
     assert (real / os.environ["SHARED_DIR"]).stat().st_ino == int(os.environ["SHARED_INO"])
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
     assert all(int(status[k], 16) == 0 for k in ("CapEff", "CapPrm", "CapInh", "CapAmb"))

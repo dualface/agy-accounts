@@ -35,12 +35,17 @@ const UNMOUNT_GRACE: Duration = Duration::from_secs(5);
 const EXIT_IDLE: Duration = Duration::from_secs(30);
 const UNMOUNT_WAIT: Duration = Duration::from_secs(5);
 
-pub(crate) struct Mount {
+pub(crate) struct FuseMount {
     pub(crate) session: Option<BackgroundSession>,
     pub(crate) fuse_fd: OwnedFd,
     pub(crate) negotiated: (Version, InitFlags, InitFlags),
     pub(crate) state: Arc<Mutex<State>>,
     pub(crate) resumed: bool,
+}
+
+pub(crate) struct Mount {
+    pub(crate) cli: FuseMount,
+    pub(crate) gemini: Option<FuseMount>,
     pub(crate) idle_since: Option<Instant>,
 }
 
@@ -65,6 +70,18 @@ pub(crate) fn fuse_config(account: u32) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName(format!("agy-accounts-{account}")),
+        MountOption::Subtype("agy-accounts".into()),
+        MountOption::DefaultPermissions,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+    ];
+    config
+}
+
+pub(crate) fn fuse_config_gemini(account: u32) -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName(format!("agy-accounts-gemini-{account}")),
         MountOption::Subtype("agy-accounts".into()),
         MountOption::DefaultPermissions,
         MountOption::NoDev,
@@ -150,9 +167,17 @@ impl Daemon {
             Request::Register { account, pid, cwd } => {
                 let registered = {
                     let _g = self.setup_lock.lock().unwrap();
-                    let active = self.mounts.lock().unwrap().contains_key(&account);
+                    let ap = self.paths.account(account);
+                    let (cli_active, gemini_active) = {
+                        let mounts = self.mounts.lock().unwrap();
+                        (
+                            mounts.contains_key(&account),
+                            mounts.get(&account).is_some_and(|m| m.gemini.is_some()),
+                        )
+                    };
                     match setup::prepare(&self.paths, account, |mnt| {
-                        if !active {
+                        if (mnt == ap.mnt && !cli_active) || (mnt == ap.gemini_mnt && !gemini_active)
+                        {
                             clear_stale_mount(mnt);
                         }
                     })
@@ -277,10 +302,45 @@ impl Daemon {
         }
     }
 
+    fn spawn_fuse(fs: AgyFs, mnt: &Path, config: &Config) -> Result<FuseMount> {
+        let state = fs.state_handle();
+        let session = Session::new(fs, mnt, config)
+            .with_context(|| format!("mount {}", mnt.display()))?;
+        let negotiated = session
+            .negotiated_state()
+            .context("FUSE session finished INIT without a protocol version")?;
+        let fuse_fd = rustix::io::fcntl_dupfd_cloexec(session.as_fd(), 0)?;
+        let session = session.spawn()?;
+        Ok(FuseMount {
+            session: Some(session),
+            fuse_fd,
+            negotiated,
+            state,
+            resumed: false,
+        })
+    }
+
+    fn mount_gemini(&self, account: u32) -> Result<FuseMount> {
+        let ap = self.paths.account(account);
+        let fs = AgyFs::new_gemini(
+            account,
+            self.paths.real_gemini.clone(),
+            ap.gemini.clone(),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.gate),
+        );
+        let mounted = Self::spawn_fuse(fs, &ap.gemini_mnt, &fuse_config_gemini(account))?;
+        log!("account {account}: mounted {}", ap.gemini_mnt.display());
+        Ok(mounted)
+    }
+
     fn ensure_mount(&self, account: u32) -> Result<()> {
         let mut mounts = self.mounts.lock().unwrap();
         if let Some(m) = mounts.get_mut(&account) {
             m.idle_since = None;
+            if m.gemini.is_none() {
+                m.gemini = Some(self.mount_gemini(account)?);
+            }
             return Ok(());
         }
         let ap = self.paths.account(account);
@@ -291,23 +351,21 @@ impl Daemon {
             Arc::clone(&self.shared),
             Arc::clone(&self.gate),
         );
-        let state = fs.state_handle();
-        let session = Session::new(fs, &ap.mnt, &fuse_config(account))
-            .with_context(|| format!("mount {}", ap.mnt.display()))?;
-        let negotiated = session
-            .negotiated_state()
-            .context("FUSE session finished INIT without a protocol version")?;
-        let fuse_fd = rustix::io::fcntl_dupfd_cloexec(session.as_fd(), 0)?;
-        let session = session.spawn()?;
+        let cli = Self::spawn_fuse(fs, &ap.mnt, &fuse_config(account))?;
         log!("account {account}: mounted {}", ap.mnt.display());
+        let gemini = match self.mount_gemini(account) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(mounts);
+                self.unmount_fuse(account, &ap.mnt, cli);
+                return Err(e);
+            }
+        };
         mounts.insert(
             account,
             Mount {
-                session: Some(session),
-                fuse_fd,
-                negotiated,
-                state,
-                resumed: false,
+                cli,
+                gemini: Some(gemini),
                 idle_since: None,
             },
         );
@@ -364,22 +422,30 @@ impl Daemon {
         }
     }
 
-    /// Detach an account's mount. Must be called with `setup_lock` held so a
+    /// Detach an account's mounts. Must be called with `setup_lock` held so a
     /// new mount at the same path cannot appear meanwhile. If leftover
     /// processes still use the filesystem, its session keeps serving them
     /// until they exit instead of blocking here.
-    fn unmount(&self, account: u32, mut m: Mount) {
-        let mnt = self.paths.account(account).mnt;
+    fn unmount(&self, account: u32, m: Mount) {
+        let ap = self.paths.account(account);
+        if let Some(gemini) = m.gemini {
+            self.unmount_fuse(account, &ap.gemini_mnt, gemini);
+        }
+        self.unmount_fuse(account, &ap.mnt, m.cli);
+    }
+
+    fn unmount_fuse(&self, account: u32, mnt: &Path, mut m: FuseMount) {
         {
             let _spawn = self.spawn_lock.read().unwrap();
-            fusermount_unmount(&mnt);
+            fusermount_unmount(mnt);
         }
         let Some(session) = m.session.take() else {
             return;
         };
         if !connection_ended(m.fuse_fd.as_fd(), UNMOUNT_WAIT) {
             log!(
-                "account {account}: unmounted; still used by leftover processes, serving them until they exit"
+                "account {account}: unmounted {}; still used by leftover processes, serving them until they exit",
+                mnt.display()
             );
             std::mem::forget(session);
             return;
@@ -390,8 +456,8 @@ impl Daemon {
             session.umount_and_join()
         };
         match result {
-            Ok(()) => log!("account {account}: unmounted"),
-            Err(e) => log!("account {account}: unmount finished with: {e}"),
+            Ok(()) => log!("account {account}: unmounted {}", mnt.display()),
+            Err(e) => log!("account {account}: unmount {} finished with: {e}", mnt.display()),
         }
     }
 
@@ -399,8 +465,12 @@ impl Daemon {
     /// connections, and stale mount points are cleared on the next mount.
     fn shutdown_locked(&self, _setup: std::sync::MutexGuard<'_, ()>, reason: &str) -> ! {
         let mounts = self.mounts.lock().unwrap();
-        for account in mounts.keys() {
-            fusermount_unmount(&self.paths.account(*account).mnt);
+        for (account, m) in mounts.iter() {
+            let ap = self.paths.account(*account);
+            if m.gemini.is_some() {
+                fusermount_unmount(&ap.gemini_mnt);
+            }
+            fusermount_unmount(&ap.mnt);
         }
         let _ = fs::remove_file(self.paths.socket());
         log!("daemon exiting ({reason})");
