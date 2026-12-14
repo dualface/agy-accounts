@@ -145,6 +145,9 @@ fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let _ = fs::remove_file(&poll_log);
     let mut child = Command::new(exe);
     child
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_TTY")
         .arg("run")
         .arg(account.to_string())
         .arg("--")

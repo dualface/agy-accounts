@@ -48,6 +48,9 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     let exe = env::current_exe().context("locate own executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_TTY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
