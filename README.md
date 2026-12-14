@@ -58,11 +58,17 @@ home (agy-2)  Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)  
 
 ## 安装
 
-依赖：Linux、`bwrap`（bubblewrap）、`fusermount3`（fuse3）、本机已安装 `agy`。
+需要 Linux 5.6 或更新版本、Rust、`fusermount3` 和本机安装的 `agy`。安装辅助程序需要 `sudo`、`setfacl` 和 `setcap`，Ubuntu 对应的软件包有 `fuse3`、`acl` 和 `libcap2-bin`。请用日常账号运行安装命令。
 
 ```bash
 make install
 ```
+
+安装时会把独立的挂载程序放到 `/usr/local/libexec/agy-mount-<UID>`，由 root 持有，通过 ACL 仅向安装用户开放执行权限。该文件带有 `CAP_SYS_ADMIN`，这是一项范围很广的系统能力。请只安装可信构建，并确保安装目录支持 ACL 和文件能力。单独运行 `cargo install` 不会完成这一步。可以用 `make uninstall-helper` 移除本用户的辅助程序，移除后无法启动新的账号会话。
+
+日常启动无需 sudo。辅助程序创建私有挂载命名空间，把账号的 FUSE 视图和配置挂载到默认路径，并保留共享子目录。启动 agy 前会清空进程能力。子进程保留真实 HOME 和用户组，可以自行启动无特权的 `bwrap`。会话启用了 `no_new_privs`，无法通过 sudo、setuid 或文件能力获得新权限。文件能力还会使动态加载器过滤 `LD_PRELOAD` 等环境变量。
+
+`HOME` 必须与系统登记的主目录一致。挂载目录必须属于当前用户，路径中不能有软链接。账号视图用于切换凭据，同一用户仍可访问其他账号的存储目录。
 
 默认安装到 `~/.local/bin`，并建立 `agy-1`、`agy-2`、`agy-3` 三个命令。请确认 `~/.local/bin` 在 `PATH` 里。
 
@@ -156,6 +162,11 @@ agy-accounts alias            # 列出全部别名，加 --json 输出 JSON
 ```bash
 cargo test
 cargo clippy --all-targets
+
+# 已安装辅助程序、守护进程运行中、有两个现存账号且已安装 bwrap 时，验证并发挂载、嵌套沙箱与信号处理
+make build
+agy-1 --help
+tests/mount.py 1 2
 ```
 
 ## 许可证
