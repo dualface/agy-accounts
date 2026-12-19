@@ -86,7 +86,7 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 1);
 
-    // 3) usage table shows PLAN column and usage --json includes plan (null when unset)
+    // 3) usage table shows PLAN column and usage --json includes plan (1x when unset)
     //    and keeps legacy numeric remaining_fraction (0.0) even when cache stores null.
     for n in [1u32, 2u32] {
         let dir = home.join(format!(".agy-accounts/{n}"));
@@ -119,7 +119,7 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert_eq!(accs[0]["account"], 1);
     assert_eq!(accs[0]["plan"], "20x");
     assert_eq!(accs[1]["account"], 2);
-    assert!(accs[1]["plan"].is_null());
+    assert_eq!(accs[1]["plan"], "1x");
     assert_eq!(
         accs[1]["usage"]["groups"][0]["buckets"][1]["remaining_fraction"].as_f64(),
         Some(0.0)
@@ -151,7 +151,18 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
         .unwrap();
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(v["plan"].is_null());
+    assert_eq!(v["plan"], "1x");
+    assert!(!home.join(".agy-accounts/1/plan").exists());
+    let all = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "--json"])
+        .output()
+        .unwrap();
+    let plans: Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(
+        plans,
+        serde_json::json!([{"account":1,"plan":"1x"},{"account":2,"plan":"1x"}])
+    );
 
     // 5) CLI help reflects plan, select, and agyc.
     let out = Command::new(bin).arg("--help").output().unwrap();

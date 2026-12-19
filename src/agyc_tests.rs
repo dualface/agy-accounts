@@ -918,3 +918,32 @@ fn ipc_rejects_mismatched_model_group_and_unscoped_reservation_control() {
 
     fs::remove_dir_all(&paths.home).unwrap();
 }
+
+#[test]
+fn default_plan_refreshes_and_requires_full_five_hour_quota() {
+    let paths = temp_paths("default");
+    mark_logged_in(&paths, 1);
+    let _td = TestDaemon::start(
+        paths.clone(),
+        Some(Arc::new(|_| Ok(full_groups(0.5, 1.0, 0.5, 0.99)))),
+        ReservationBookSnap::default(),
+        Duration::from_secs(2),
+    );
+    let preview = |model, group| launcher::preview_select(&paths, &resolved(model, group)).unwrap();
+    let chosen = preview("gemini-4-neon-high", ModelGroup::Gemini)
+        .selected
+        .unwrap();
+    assert_eq!(chosen.plan, "1x");
+    assert!(
+        preview("claude-sonnet-5-5-high", ModelGroup::ThirdParty)
+            .selected
+            .is_none()
+    );
+    fs::write(paths.config(), r#"{"plans":{"1x":{"task_5h":90}}}"#).unwrap();
+    assert!(
+        preview("claude-sonnet-5-5-high", ModelGroup::ThirdParty)
+            .selected
+            .is_some()
+    );
+    fs::remove_dir_all(paths.home).unwrap();
+}

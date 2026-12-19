@@ -116,7 +116,7 @@ Examples:
   agy-accounts plan 1 20x         # configure account 1 as 20x
   agy-accounts plan 1             # print the plan of account 1
   agy-accounts plan 1 --clear
-  agy-accounts plan --json        # list all configured plans";
+  agy-accounts plan --json        # list all effective plans";
 
 const SELECT_EXAMPLES: &str = "\
 Examples:
@@ -248,7 +248,8 @@ enum Cmd {
     /// Set, show or clear an account's subscription plan.
     #[command(
         long_about = "Configure an account's subscription plan for `agyc` auto-selection.\n\n\
-            Built-in plans: 20x (min_weekly 0%, task_5h 10%) and 5x (min_weekly 0%,\n\
+            Unset and cleared plans default to 1x (min_weekly 0%, task_5h 100%).\n\
+            Other built-in plans: 20x (min_weekly 0%, task_5h 10%) and 5x (min_weekly 0%,\n\
             task_5h 40%). Override thresholds or add custom plans in\n\
             ~/.agy-accounts/config.json. Stored in ~/.agy-accounts/<N>/plan.",
         after_help = PLAN_EXAMPLES
@@ -257,7 +258,7 @@ enum Cmd {
         /// Account number (1, 2, ...).
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
         account: Option<u32>,
-        /// Subscription plan name (e.g. 20x, 5x).
+        /// Subscription plan name (e.g. 1x, 5x, 20x).
         #[arg(conflicts_with = "clear", requires = "account")]
         plan: Option<String>,
         /// Remove the plan configuration.
@@ -666,7 +667,7 @@ fn plan_cmd(
                 .collect();
             println!("{}", serde_json::to_string_pretty(&list)?);
         } else if all.is_empty() {
-            println!("no plans set; use: agy-accounts plan <N> <20x|5x>");
+            println!("no accounts found; unset plans default to 1x");
         } else {
             for (n, p) in all {
                 println!("agy-{n}\t{p}");
@@ -677,21 +678,16 @@ fn plan_cmd(
     let (value, message) = if let Some(name) = plan_name {
         let p = plan::set(paths, account, &name)?;
         let m = format!("agy-{account} plan set to {p:?}");
-        (Some(p), m)
-    } else if clear {
-        let had = plan::clear(paths, account)?;
-        let m = if had {
-            format!("agy-{account} plan cleared")
-        } else {
-            format!("agy-{account} has no plan")
-        };
-        (None, m)
-    } else {
-        let p = plan::load(paths, account);
-        let m = p
-            .clone()
-            .unwrap_or_else(|| format!("agy-{account} has no plan"));
         (p, m)
+    } else if clear {
+        plan::clear(paths, account)?;
+        (
+            plan::DEFAULT.to_string(),
+            format!("agy-{account} using default plan {}", plan::DEFAULT),
+        )
+    } else {
+        let p = plan::load(paths, account).context("cannot read account plan")?;
+        (p.clone(), p)
     };
     if as_json {
         println!(

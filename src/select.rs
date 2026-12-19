@@ -249,7 +249,7 @@ pub fn evaluate(
         let Some(policy) = input.plan_policy else {
             eval.reason = match &input.plan_name {
                 Some(name) => format!("unknown plan {name:?}"),
-                None => "no plan configured".to_string(),
+                None => "unreadable or empty plan".to_string(),
             };
             evals.push(eval);
             continue;
@@ -420,7 +420,7 @@ pub fn evaluate(
     } else if valid_plan_count == 0 {
         (
             FailureKind::NoValidPlan,
-            "no logged-in accounts have a valid plan configured; run `agy-accounts plan <N> <20x|5x>`"
+            "no logged-in accounts have a valid plan configured; run `agy-accounts plan <N> <1x|5x|20x>`"
                 .to_string(),
         )
     } else if quota_insufficient_count > 0 {

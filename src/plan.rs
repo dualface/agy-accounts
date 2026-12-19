@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
 
+pub const DEFAULT: &str = "1x";
 const FILE: &str = "plan";
 const MAX_CHARS: usize = 32;
 
@@ -39,6 +40,13 @@ impl PlanConfig {
             PlanPolicy {
                 min_weekly: 0.0,
                 task_5h: 40.0,
+            },
+        );
+        plans.insert(
+            DEFAULT.to_string(),
+            PlanPolicy {
+                min_weekly: 0.0,
+                task_5h: 100.0,
             },
         );
         Self { plans }
@@ -141,17 +149,22 @@ pub fn load_config(paths: &Paths) -> Result<PlanConfig> {
 }
 
 pub fn load(paths: &Paths, account: u32) -> Option<String> {
-    let s = fs::read_to_string(paths.account(account).dir.join(FILE)).ok()?;
+    let s = match fs::read_to_string(paths.account(account).dir.join(FILE)) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(DEFAULT.into()),
+        Err(_) => return None,
+    };
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Configured plan of every account that has one.
+/// Effective plans for existing account directories, including implicit 1x.
 pub fn load_all(paths: &Paths) -> HashMap<u32, String> {
     fs::read_dir(&paths.root)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .filter(|n| *n > 0)
         .filter_map(|n| Some((n, load(paths, n)?)))
@@ -269,7 +282,8 @@ mod tests {
     #[test]
     fn set_load_clear_and_reject_unknown() {
         let p = temp_paths("set");
-        assert_eq!(load(&p, 1), None);
+        assert_eq!(load(&p, 1).as_deref(), Some("1x"));
+        assert_eq!(set(&p, 1, "1x").unwrap(), "1x");
         assert!(set(&p, 1, "unknown").is_err());
         assert_eq!(set(&p, 1, " 20x ").unwrap(), "20x");
         assert_eq!(load(&p, 1).as_deref(), Some("20x"));
@@ -277,7 +291,7 @@ mod tests {
         assert_eq!(load_all(&p).len(), 2);
         assert!(clear(&p, 1).unwrap());
         assert!(!clear(&p, 1).unwrap());
-        assert_eq!(load(&p, 1), None);
+        assert_eq!(load(&p, 1).as_deref(), Some("1x"));
         fs::remove_dir_all(&p.home).unwrap();
     }
 }
