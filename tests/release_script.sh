@@ -44,8 +44,14 @@ state=${FAKE_STATE:?}
 echo "gh $*" >>"$state/gh.log"
 case "$1 $2" in
 "auth status") exit 0 ;;
-"run list") echo 4242 ;;
-"run view") echo "completed $(cat "$state/conclusion")" ;;
+"run list")
+	[ "${FAKE_HANG:-}" = list ] && exec sleep 30.123
+	echo 4242
+	;;
+"run view")
+	[ "${FAKE_HANG:-}" = view ] && exec sleep 30.123
+	if [ "$(cat "$state/conclusion")" = pending ]; then echo "in_progress "; else echo "completed $(cat "$state/conclusion")"; fi
+	;;
 api*) printf '  version "%s"\n' "$(cat "$state/tap")" | base64 ;;
 *) echo "fake gh: unexpected $*" >&2; exit 9 ;;
 esac
@@ -62,6 +68,13 @@ exec REALCARGO "$@"
 EOF
 sed -i "s|REALCARGO|$(command -v cargo)|" "$T/failcargo"
 mkdir -p "$T/failbin" && cp "$T/failcargo" "$T/failbin/cargo" && chmod +x "$T/failbin/cargo"
+# Skips test and clippy, for the cases that fail after them; metadata stays real.
+mkdir -p "$T/passbin"
+printf '#!/usr/bin/env bash
+case "$1" in test | clippy) exit 0 ;; esac
+exec %s "$@"
+' "$(command -v cargo)" >"$T/passbin/cargo"
+chmod +x "$T/passbin/cargo"
 
 export FAKE_STATE="$T/state"
 mkdir -p "$FAKE_STATE"
@@ -101,7 +114,9 @@ expect_fail "format leading zero" "version must look like" scripts/release.sh 0.
 expect_fail "not greater (equal)" "must be greater" scripts/release.sh --no-wait "$CUR"
 expect_fail "not greater (lower)" "must be greater" scripts/release.sh --no-wait "$LOWER"
 PATH="$T/nogh" expect_fail "gh missing" "missing required tool: gh" scripts/release.sh "$NEXT"
-PATH="$T/nogh" run scripts/release.sh --dry-run "$NEXT" && ok "dry-run works without gh" || ko "dry-run without gh"
+PATH="$T/nogh" expect_fail "dry-run checks gh too" "missing required tool: gh" scripts/release.sh --dry-run "$NEXT"
+PATH="$T/nogh" run scripts/release.sh --dry-run --no-wait "$NEXT" && same_state && ok "dry-run --no-wait works without gh" ||
+	{ ko "dry-run --no-wait without gh"; sed 's/^/    /' "$T/out"; }
 git -C "$W" checkout -q -b other
 expect_fail "not on main" "releases are cut from main" scripts/release.sh --no-wait "$NEXT"
 git -C "$W" checkout -q main
@@ -113,6 +128,12 @@ if run scripts/release.sh --no-wait "$NEXT"; then ko "local tag (exit 0)"; else 
 git -C "$W" tag -d "$TAG" >/dev/null
 git -C "$W" push -q origin "$base:refs/tags/$TAG"
 expect_fail "remote tag exists" "scripts/release.sh --resume $NEXT" scripts/release.sh --no-wait "$NEXT"
+# The remote tag is reported before the version and local tag checks.
+git -C "$W" tag "$TAG"
+if run scripts/release.sh --no-wait "$NEXT"; then ko "remote tag before local tag (exit 0)"; else
+	grep -q "scripts/release.sh --resume $NEXT" "$T/out" && ok "remote tag reported before local tag" || ko "remote tag before local tag msg"
+fi
+git -C "$W" tag -d "$TAG" >/dev/null
 git -C "$W" push -q origin ":refs/tags/$TAG"
 git -C "$W" tag -d "$TAG" >/dev/null 2>&1
 git clone -q "$T/origin.git" "$T/other"
@@ -124,11 +145,25 @@ base="$(git -C "$W" rev-parse HEAD)"
 # --- failed check restores the files
 PATH="$T/failbin:$T/bin:$REAL_PATH" expect_fail "cargo test failure restores files" "fake cargo: test failed" scripts/release.sh --no-wait "$NEXT"
 
-# --- rejected push rolls back, then the rerun succeeds (real cargo)
-printf '#!/bin/sh\necho rejected-by-hook >&2\nexit 1\n' >"$T/origin.git/hooks/pre-receive"
-chmod +x "$T/origin.git/hooks/pre-receive"
-expect_fail "rejected push rolls back commit and tag" "removed the local tag $TAG" scripts/release.sh --no-wait "$NEXT"
-rm "$T/origin.git/hooks/pre-receive"
+# --- a failed tag (signing with a broken gpg) rolls back the release commit
+git -C "$W" config tag.gpgSign true
+git -C "$W" config gpg.program false
+PATH="$T/passbin:$T/bin:$REAL_PATH" expect_fail "tag failure rolls back the commit" "rolled back: no local tag $TAG" scripts/release.sh --no-wait "$NEXT"
+git -C "$W" config --unset tag.gpgSign
+git -C "$W" config --unset gpg.program
+
+# --- a push whose tag update is refused leaves origin untouched (atomic) and
+# rolls back locally; then the rerun succeeds (real cargo)
+origin_main="$(git -C "$T/origin.git" rev-parse main)"
+# shellcheck disable=SC2016 # expands when the hook runs
+printf '#!/bin/sh\ncase "$1" in refs/tags/*) echo "tag refused by hook" >&2; exit 1 ;; esac\n' >"$T/origin.git/hooks/update"
+chmod +x "$T/origin.git/hooks/update"
+PATH="$T/passbin:$T/bin:$REAL_PATH" expect_fail "rejected push rolls back commit and tag" "rolled back: no local tag $TAG" scripts/release.sh --no-wait "$NEXT"
+if [ "$(git -C "$T/origin.git" rev-parse main)" = "$origin_main" ] &&
+	! git -C "$T/origin.git" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+	ok "refused tag update leaves origin main and tags unchanged"
+else ko "origin changed by a partly refused push"; fi
+rm "$T/origin.git/hooks/update"
 if run scripts/release.sh --no-wait "$NEXT"; then
 	files="$(git -C "$T/origin.git" diff --name-only main~1 main | tr '\n' ' ')"
 	ttype="$(git -C "$T/origin.git" cat-file -t "$TAG")"
@@ -171,6 +206,19 @@ expect_resume "resume: tap stale, sync fixes it" 0 "released $TAG"
 grep -qx "sync --skip-wait $TAG" "$FAKE_STATE/gh.log" && ok "sync called with --skip-wait $TAG" || { ko "sync args"; cat "$FAKE_STATE/gh.log"; }
 echo "$CUR" >"$FAKE_STATE/tap"; stub_sync 'exit 0'
 expect_resume "resume: tap still stale after sync" 1 "after the sync, expected $NEXT"
+# Bounded waits: a hung query stops at the deadline with the --resume hint.
+echo success >"$FAKE_STATE/conclusion"; echo "$NEXT" >"$FAKE_STATE/tap"
+start=$(date +%s)
+FAKE_HANG=list AGY_RELEASE_RUN_APPEAR_TIMEOUT=2 expect_resume "resume: hung run list hits the deadline" 1 "no release.yml run for $TAG after 2s"
+grep -q "scripts/release.sh --resume $NEXT" "$T/out" && [ $(($(date +%s) - start)) -lt 15 ] &&
+	ok "hung run list stops in time with the --resume hint" || ko "hung run list timing or hint"
+start=$(date +%s)
+FAKE_HANG=view AGY_RELEASE_RUN_FINISH_TIMEOUT=2 expect_resume "resume: hung run view hits the deadline" 1 "did not finish within 2s"
+[ $(($(date +%s) - start)) -lt 15 ] && ok "hung run view stops in time" || ko "hung run view timing"
+echo pending >"$FAKE_STATE/conclusion"
+AGY_RELEASE_RUN_FINISH_TIMEOUT=3 AGY_RELEASE_POLL_INTERVAL=1 expect_resume "resume: run still pending hits the deadline" 1 "status: in_progress"
+sleep 1
+pgrep -f '^sleep 30\.123$' >/dev/null && ko "with_timeout left the hung query running" || ok "no hung query left running"
 cp "$T/sync.orig" "$W/scripts/sync-homebrew-tap.sh"
 if run scripts/release.sh --resume "$MA.$MI.$((PA + 9))"; then ko "resume missing tag (exit 0)"; else grep -q "is not on origin" "$T/out" && ok "resume: missing tag" || { ko "resume missing tag msg"; cat "$T/out"; }; fi
 

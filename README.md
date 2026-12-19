@@ -319,11 +319,11 @@ scripts/release.sh X.Y.Z      # 或 make release VERSION=X.Y.Z
 5. 等待标签触发的 release workflow 完成：构建各平台压缩包，创建 GitHub Release，并同步 `dualface/homebrew-tap`。
 6. 确认 tap 中的 formula 已是新版本；如果不是，调用 `scripts/sync-homebrew-tap.sh` 补推后再确认一次。
 
-先用 `scripts/release.sh --dry-run X.Y.Z` 预览：它只做前提检查，打印将要产生的改动和后续步骤，不写文件、不提交、不推送。
+先用 `scripts/release.sh --dry-run X.Y.Z` 预览：它做同样的前提检查（含 `gh`，加 `--no-wait` 时不查），打印将要产生的改动和后续步骤，不写文件、不提交、不推送。
 
 失败时的处理：
 
-- 推送之前失败（检查不通过、推送被拒）：脚本把本地恢复到运行前的状态。修复原因后，重跑同一条命令。
+- 推送之前失败（检查不通过、打标签失败、推送被拒）：脚本把本地恢复到运行前的状态。修复原因后，重跑同一条命令。
 - 推送之后失败（workflow 失败或超时、tap 未同步）：修复原因（例如在 GitHub 上重跑 workflow）后，运行 `scripts/release.sh --resume X.Y.Z`，只重做等待 workflow 和确认 tap 两步。
 - 只想推送、稍后再确认：加 `--no-wait`，之后用 `--resume` 确认。
 

@@ -14,9 +14,10 @@ TAP_SLUG=dualface/homebrew-tap
 REMOTE=origin
 BRANCH=main
 WORKFLOW=release.yml
-RUN_APPEAR_TIMEOUT=300
-RUN_FINISH_TIMEOUT=1800
-POLL_INTERVAL=15
+# Seconds. The environment overrides exist for tests/release_script.sh.
+RUN_APPEAR_TIMEOUT="${AGY_RELEASE_RUN_APPEAR_TIMEOUT:-300}"
+RUN_FINISH_TIMEOUT="${AGY_RELEASE_RUN_FINISH_TIMEOUT:-1800}"
+POLL_INTERVAL="${AGY_RELEASE_POLL_INTERVAL:-15}"
 BUMP_FILES=(Cargo.toml Cargo.lock README.md)
 
 dry_run=0
@@ -78,7 +79,8 @@ need_tools=(git awk diff)
 if [ "$resume" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
 	need_tools+=(cargo jq)
 fi
-if [ "$dry_run" -eq 0 ] && [ "$no_wait" -eq 0 ]; then
+# A dry run checks gh too, so it fails exactly where the real run would.
+if [ "$no_wait" -eq 0 ]; then
 	need_tools+=(gh base64)
 fi
 for tool in "${need_tools[@]}"; do
@@ -92,13 +94,24 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 workdir="$(mktemp -d)"
-restore_bump=0
+# rollback: 0 nothing to undo; 1 the bump is written; 2 the release commit
+# and maybe the tag exist but the push has not succeeded. Any exit in that
+# window restores the state from before the run, so the same command can run
+# again.
+rollback=0
 cleanup() {
-	# Undo a bump that was written but never committed, so a failed check
-	# leaves the working tree as it was.
-	if [ "$restore_bump" -eq 1 ]; then
-		git checkout --quiet -- "${BUMP_FILES[@]}" || true
-	fi
+	case "$rollback" in
+	1) git checkout --quiet -- "${BUMP_FILES[@]}" || true ;;
+	2)
+		if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+			git tag -d "$tag" >/dev/null || true
+		fi
+		# The tree was clean at $base, so the hard reset drops only the
+		# release commit.
+		git reset --quiet --hard "$base" || true
+		printf 'rolled back: no local tag %s, %s reset to %s\n' "$tag" "$BRANCH" "${base:0:12}" >&2
+		;;
+	esac
 	rm -rf "$workdir"
 }
 trap cleanup EXIT
@@ -173,8 +186,14 @@ check_preconditions() {
 	branch="$(git symbolic-ref --quiet --short HEAD)" || die "HEAD is detached; check out $BRANCH"
 	[ "$branch" = "$BRANCH" ] || die "releases are cut from $BRANCH, current branch is $branch"
 	[ -z "$(git status --porcelain)" ] || die "the working tree has uncommitted or untracked changes"
-	# --no-tags: a remote tag must not turn into a local one here, so the two
-	# tag checks below report where the tag really is.
+	# The remote tag goes first: when it exists, a release of this version
+	# was already pushed, and --resume is the way on whatever else differs.
+	local remote_tag
+	remote_tag="$(git ls-remote --tags "$REMOTE" "refs/tags/$tag")" || die "cannot list tags on $REMOTE"
+	[ -z "$remote_tag" ] ||
+		die "tag $tag already exists on $REMOTE; to finish that release run: scripts/release.sh --resume $version"
+	# --no-tags: a remote tag must not turn into a local one here, so the
+	# local tag check below reports where the tag really is.
 	git fetch --quiet --no-tags "$REMOTE" "refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" ||
 		die "cannot fetch $REMOTE/$BRANCH"
 	[ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/remotes/$REMOTE/$BRANCH")" ] ||
@@ -185,10 +204,6 @@ check_preconditions() {
 	if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
 		die "tag $tag already exists locally"
 	fi
-	local remote_tag
-	remote_tag="$(git ls-remote --tags "$REMOTE" "refs/tags/$tag")" || die "cannot list tags on $REMOTE"
-	[ -z "$remote_tag" ] ||
-		die "tag $tag already exists on $REMOTE; to finish that release run: scripts/release.sh --resume $version"
 	base="$(git rev-parse HEAD)"
 	printf 'current version %s, new version %s\n' "$current" "$version" >&2
 }
@@ -200,36 +215,77 @@ write_bump() {
 	bump_readme README.md "$dir/README.md"
 }
 
+# with_timeout SECS CMD...: run CMD, and stop it with SIGTERM after SECS.
+# Portable stand-in for coreutils timeout, which macOS lacks.
+with_timeout() {
+	local secs="$1" pid dog rc=0
+	shift
+	"$@" &
+	pid=$!
+	(
+		sleep "$secs" &
+		nap=$!
+		trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+		wait "$nap"
+		kill -TERM "$pid" 2>/dev/null
+	) >/dev/null 2>&1 &
+	dog=$!
+	wait "$pid" || rc=$?
+	kill -TERM "$dog" 2>/dev/null
+	wait "$dog" 2>/dev/null || true
+	return "$rc"
+}
+
+# remaining DEADLINE: whole seconds left before DEADLINE, at least 0.
+remaining() {
+	local left=$(($1 - $(date +%s)))
+	[ "$left" -gt 0 ] || left=0
+	printf '%s' "$left"
+}
+
 wait_for_workflow() {
-	local commit run_id deadline
+	local commit run_id deadline left
+	local appear_hint="no $WORKFLOW run for $tag after ${RUN_APPEAR_TIMEOUT}s; check: gh run list --repo $REPO_SLUG --workflow $WORKFLOW
+when it finishes, run: scripts/release.sh --resume $version"
 	commit="$(git rev-parse "refs/tags/$tag^{commit}")"
 	step "waiting for the $WORKFLOW run of $tag"
 	deadline=$(($(date +%s) + RUN_APPEAR_TIMEOUT))
 	while :; do
-		run_id="$(gh run list --repo "$REPO_SLUG" --workflow "$WORKFLOW" --branch "$tag" \
-			--event push --limit 20 --json databaseId,headSha \
-			--jq "map(select(.headSha == \"$commit\")) | .[0].databaseId // empty")" ||
-			die "cannot list workflow runs of $REPO_SLUG"
+		left="$(remaining "$deadline")"
+		[ "$left" -gt 0 ] || die "$appear_hint"
+		if ! run_id="$(with_timeout "$left" gh run list --repo "$REPO_SLUG" --workflow "$WORKFLOW" \
+			--branch "$tag" --event push --limit 20 --json databaseId,headSha \
+			--jq "map(select(.headSha == \"$commit\")) | .[0].databaseId // empty")"; then
+			[ "$(remaining "$deadline")" -gt 0 ] || die "$appear_hint"
+			die "cannot list workflow runs of $REPO_SLUG; when the run finishes, run: scripts/release.sh --resume $version"
+		fi
 		[ -n "$run_id" ] && break
-		[ "$(date +%s)" -lt "$deadline" ] ||
-			die "no $WORKFLOW run for $tag after ${RUN_APPEAR_TIMEOUT}s; check: gh run list --repo $REPO_SLUG --workflow $WORKFLOW
-when it finishes, run: scripts/release.sh --resume $version"
-		sleep "$POLL_INTERVAL"
+		left="$(remaining "$deadline")"
+		[ "$left" -gt 0 ] || die "$appear_hint"
+		sleep "$((left < POLL_INTERVAL ? left : POLL_INTERVAL))"
 	done
 	printf 'run: https://github.com/%s/actions/runs/%s\n' "$REPO_SLUG" "$run_id" >&2
-	local state status conclusion
+	local state status=unknown conclusion
+	local finish_hint
 	deadline=$(($(date +%s) + RUN_FINISH_TIMEOUT))
 	while :; do
-		state="$(gh run view "$run_id" --repo "$REPO_SLUG" --json status,conclusion \
-			--jq '.status + " " + .conclusion')" || die "cannot read workflow run $run_id"
+		finish_hint="workflow run $run_id did not finish within ${RUN_FINISH_TIMEOUT}s (status: $status)
+when it finishes, run: scripts/release.sh --resume $version"
+		left="$(remaining "$deadline")"
+		[ "$left" -gt 0 ] || die "$finish_hint"
+		if ! state="$(with_timeout "$left" gh run view "$run_id" --repo "$REPO_SLUG" \
+			--json status,conclusion --jq '.status + " " + .conclusion')"; then
+			[ "$(remaining "$deadline")" -gt 0 ] || die "$finish_hint"
+			die "cannot read workflow run $run_id; when it finishes, run: scripts/release.sh --resume $version"
+		fi
 		status="${state%% *}"
 		conclusion="${state#* }"
 		[ "$status" = completed ] && break
-		[ "$(date +%s)" -lt "$deadline" ] ||
-			die "workflow run $run_id did not finish within ${RUN_FINISH_TIMEOUT}s (status: $status)
+		left="$(remaining "$deadline")"
+		[ "$left" -gt 0 ] || die "workflow run $run_id did not finish within ${RUN_FINISH_TIMEOUT}s (status: $status)
 when it finishes, run: scripts/release.sh --resume $version"
-		printf '  %s, checking again in %ss...\n' "$status" "$POLL_INTERVAL" >&2
-		sleep "$POLL_INTERVAL"
+		printf '  %s, checking again in %ss...\n' "$status" "$((left < POLL_INTERVAL ? left : POLL_INTERVAL))" >&2
+		sleep "$((left < POLL_INTERVAL ? left : POLL_INTERVAL))"
 	done
 	[ "$conclusion" = success ] ||
 		die "the release workflow ended with '$conclusion'; inspect: gh run view $run_id --repo $REPO_SLUG --log-failed
@@ -304,7 +360,7 @@ fi
 
 step "bumping $current -> $version"
 write_bump "$workdir"
-restore_bump=1
+rollback=1
 for f in "${BUMP_FILES[@]}"; do
 	cat "$workdir/$f" >"$f"
 done
@@ -321,20 +377,16 @@ changed="$(git status --porcelain | awk '{ print $2 }' | sort | tr '\n' ' ')"
 	die "expected changes only in Cargo.lock Cargo.toml README.md, got: $changed"
 
 step "committing and tagging $tag"
+rollback=2
 git commit --quiet -m "Bump agy-accounts to $version" -- "${BUMP_FILES[@]}"
-restore_bump=0
 git tag -a "$tag" -m "agy-accounts $version"
 
 step "pushing $BRANCH and $tag to $REMOTE"
-if ! git push --atomic "$REMOTE" "refs/heads/$BRANCH:refs/heads/$BRANCH" "refs/tags/$tag:refs/tags/$tag"; then
-	# Roll back the release commit and tag so the same command can run again.
-	# The tree was clean before the bump, so the hard reset drops only them.
-	git tag -d "$tag" >/dev/null
-	git reset --quiet --hard "$base"
-	die "push failed; removed the local tag $tag and reset $BRANCH to ${base:0:12}.
+git push --atomic "$REMOTE" "refs/heads/$BRANCH:refs/heads/$BRANCH" "refs/tags/$tag:refs/tags/$tag" ||
+	die "push failed; the local release commit and tag are rolled back.
 Fix the cause and run the same command again. If $REMOTE did get $tag, run:
   scripts/release.sh --resume $version"
-fi
+rollback=0
 
 if [ "$no_wait" -eq 1 ]; then
 	step "pushed $tag"
