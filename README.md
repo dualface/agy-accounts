@@ -60,13 +60,26 @@ home (agy-2)  5x    Gemini Models          weekly         0%  12-13 09:15 (in 22
 
 ## 安装
 
-需要 Linux 5.6 或更新版本、Rust、`fusermount3` 和本机安装的 `agy`。安装辅助程序需要 `sudo`、`setfacl` 和 `setcap`，Ubuntu 对应的软件包有 `fuse3`、`acl` 和 `libcap2-bin`。请用日常账号运行安装命令。
+需要 Linux 5.6 或更新版本、`fusermount3` 和本机安装的 `agy`。安装挂载辅助程序需要 `sudo`、`setfacl` 和 `setcap`，Ubuntu 对应的软件包有 `fuse3`、`acl` 和 `libcap2-bin`。请用日常账号运行安装命令。
+
+### Homebrew（Linux）
+
+```bash
+brew install dualface/tap/agy-accounts
+agy-accounts install-helper
+```
+
+Homebrew 会安装 `agy-accounts`、`libexec/agy-mount` 以及默认链接 `agy-1`、`agy-2`、`agy-3` 和 `agyc`。因为 Homebrew 安装过程不执行 `sudo`，安装后需运行一次 `agy-accounts install-helper` 完成挂载辅助程序的权限配置；通过 `brew upgrade agy-accounts` 升级后，如需同步更新挂载辅助程序，请再次运行 `agy-accounts install-helper`。卸载前可用 `agy-accounts uninstall-helper` 移除本用户的挂载辅助程序。
+
+### 从源码安装
+
+从源码构建安装（需 Rust）：
 
 ```bash
 make install
 ```
 
-安装时会把独立的挂载程序放到 `/usr/local/libexec/agy-mount-<UID>`，由 root 持有，通过 ACL 仅向安装用户开放执行权限。该文件带有 `CAP_SYS_ADMIN`，这是一项范围很广的系统能力。请只安装可信构建，并确保安装目录支持 ACL 和文件能力。单独运行 `cargo install` 不会完成这一步。可以用 `make uninstall-helper` 移除本用户的辅助程序，移除后无法启动新的账号会话。
+安装时会把独立的挂载辅助程序放到 `/usr/local/libexec/agy-mount-<UID>`，由 root 持有，通过 ACL 仅向安装用户开放执行权限。该文件带有 `CAP_SYS_ADMIN`，这是一项范围很广的系统能力。请只安装可信构建，并确保安装目录支持 ACL 和文件能力。单独运行 `cargo install` 不会完成这一步，需要运行 `agy-accounts install-helper` 或 `make install-helper`。可以用 `agy-accounts uninstall-helper` 或 `make uninstall-helper` 移除本用户的挂载辅助程序，移除后无法启动新的账号会话。
 
 日常启动无需 sudo。辅助程序创建私有挂载命名空间，把账号的 FUSE 视图和配置挂载到默认路径，并保留共享子目录。启动 agy 前会清空进程能力。子进程保留真实 HOME 和用户组，可以自行启动无特权的 `bwrap`。会话启用了 `no_new_privs`，无法通过 sudo、setuid 或文件能力获得新权限。文件能力还会使动态加载器过滤 `LD_PRELOAD` 等环境变量。
 
@@ -214,6 +227,8 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |
 | `agy-accounts stop [--force] [--json]`               | 停止后台服务；有 agy 在运行时需要加 `--force`                |
 | `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令，默认 3 个，默认 `~/.local/bin` |
+| `agy-accounts install-helper [--helper PATH] [--json]` | 安装或更新本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
+| `agy-accounts uninstall-helper [--json]`             | 移除本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
 
 后台服务会在运行 `agy-N` 或 `agy-accounts usage` 时自动启动，通常不需要手动管理。`agy` 不在 `PATH` 里时，用环境变量 `AGY_BIN` 指定它的路径。
 

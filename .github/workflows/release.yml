@@ -1,0 +1,102 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pin Ubuntu 24.04 so Linux archives stay on glibc 2.39, Homebrew's
+          # current Linux Tier 1 floor. ubuntu-latest would jump to 26.04 and
+          # break brew installs on 24.04.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: agy-accounts-x86_64-unknown-linux-gnu.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: agy-accounts-aarch64-unknown-linux-gnu.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Fetch commit history so build.rs embeds the commit date and short SHA.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "error: tag must match vX.Y.Z, got: $tag" >&2
+            exit 1
+          fi
+          tag_version="${tag#v}"
+          pkg_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "agy-accounts") | .version')"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "error: tag version ($tag_version) does not match Cargo.toml package.version ($pkg_version)" >&2
+            exit 1
+          fi
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked --bins
+      - name: Package
+        run: |
+          set -euo pipefail
+          archive="${{ matrix.archive }}"
+          staging="${archive%.tar.gz}"
+          mkdir -p "$staging"
+          cp target/release/agy-accounts target/release/agy-mount LICENSE README.md "$staging/"
+          tar -czf "$archive" "$staging"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # Exposed as env so the tap step can skip itself when the secret is absent;
+    # the secrets context is not available in a step-level `if`.
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+      # Rewrites Formula/agy-accounts.rb in dualface/homebrew-tap from the
+      # checksums just published. Needs HOMEBREW_TAP_TOKEN: a PAT with
+      # contents:write on the tap repo (GITHUB_TOKEN cannot push to another
+      # repository). Without the secret the release still succeeds; repair with:
+      # scripts/sync-homebrew-tap.sh <tag>
+      - name: Sync Homebrew tap
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          gh auth setup-git
+          ./scripts/sync-homebrew-tap.sh --skip-wait --checksums dist/checksums.txt "${GITHUB_REF_NAME}"

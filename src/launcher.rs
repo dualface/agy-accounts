@@ -208,7 +208,7 @@ pub(crate) fn run_with_helper(
     let mut cmd = build_helper_command(helper, account, agy, &cwd, &agy_args);
     let child = cmd
         .spawn()
-        .with_context(|| format!("start {helper} (run make install)"))?;
+        .with_context(|| format!("start {helper} (run agy-accounts install-helper or make install)"))?;
     let code = wait_for_child(child)?;
     drop(writer);
     drop(reader);
@@ -225,7 +225,10 @@ pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
     crate::home::validate(&paths.home)?;
     let agy = agy_binary(paths)?;
     let helper = mount_helper_path();
-    ensure_executable(Path::new(&helper), "mount helper (run make install)")?;
+    ensure_executable(
+        Path::new(&helper),
+        "mount helper (run agy-accounts install-helper or make install)",
+    )?;
     let interactive = select::is_interactive(
         &agy_args,
         std::io::stdin().is_terminal(),
@@ -285,7 +288,7 @@ pub(crate) fn run_auto_with_helper<W: std::io::Write>(
     }
     let child = match cmd
         .spawn()
-        .with_context(|| format!("start {helper} (run make install)"))
+        .with_context(|| format!("start {helper} (run agy-accounts install-helper or make install)"))
     {
         Ok(c) => c,
         Err(e) => {

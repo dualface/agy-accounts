@@ -2,6 +2,7 @@ mod alias;
 mod daemon;
 mod fs;
 mod handover;
+mod helper;
 mod home;
 mod launcher;
 mod merge;
@@ -106,6 +107,17 @@ const LINK_EXAMPLES: &str = "\
 Examples:
   agy-accounts link
   agy-accounts link --count 5 --dir ~/bin --json";
+
+const INSTALL_HELPER_EXAMPLES: &str = "\
+Examples:
+  agy-accounts install-helper
+  agy-accounts install-helper --helper /path/to/agy-mount
+  agy-accounts install-helper --json";
+
+const UNINSTALL_HELPER_EXAMPLES: &str = "\
+Examples:
+  agy-accounts uninstall-helper
+  agy-accounts uninstall-helper --json";
 
 #[derive(Parser)]
 #[command(name = "agy-accounts", version = env!("AGY_VERSION"), about = ABOUT, long_about = LONG_ABOUT)]
@@ -250,6 +262,33 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Install the privileged agy-mount helper for the current user.
+    #[command(
+        long_about = "Install the privileged `agy-mount` helper to\n\
+            /usr/local/libexec/agy-mount-<UID> with root ownership, user-only\n\
+            execute ACL, and CAP_SYS_ADMIN file capability.\n\n\
+            Requires sudo, setfacl, and setcap. Run as your normal user.",
+        after_help = INSTALL_HELPER_EXAMPLES
+    )]
+    InstallHelper {
+        /// Path to the agy-mount binary (auto-detected if omitted).
+        #[arg(long)]
+        helper: Option<PathBuf>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the privileged agy-mount helper for the current user.
+    #[command(
+        long_about = "Remove /usr/local/libexec/agy-mount-<UID> for the current user.\n\n\
+            Requires sudo. Run as your normal user.",
+        after_help = UNINSTALL_HELPER_EXAMPLES
+    )]
+    UninstallHelper {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the daemon in the foreground (started automatically).
     #[command(hide = true)]
     Daemon {
@@ -287,6 +326,8 @@ fn real_main() -> Result<i32> {
         Cmd::Status { json } => status(&paths, json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
+        Cmd::InstallHelper { helper, json } => install_helper_cmd(helper.as_deref(), json),
+        Cmd::UninstallHelper { json } => uninstall_helper_cmd(json),
         Cmd::Alias {
             account,
             name,
@@ -595,4 +636,36 @@ fn select_cmd(paths: &Paths, model: Option<String>, as_json: bool) -> Result<i32
         print!("{}", select::render_preview(&report));
     }
     Ok(if ok { 0 } else { 1 })
+}
+
+fn install_helper_cmd(explicit: Option<&std::path::Path>, as_json: bool) -> Result<i32> {
+    let report = helper::install_helper(explicit)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&helper::format_install_json(&report))?
+        );
+    } else {
+        println!(
+            "installed {} -> {}",
+            report.source.display(),
+            report.target.display()
+        );
+    }
+    Ok(0)
+}
+
+fn uninstall_helper_cmd(as_json: bool) -> Result<i32> {
+    let report = helper::uninstall_helper()?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&helper::format_uninstall_json(&report))?
+        );
+    } else if report.removed {
+        println!("removed {}", report.target.display());
+    } else {
+        println!("{} was not installed", report.target.display());
+    }
+    Ok(0)
 }
