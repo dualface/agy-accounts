@@ -108,7 +108,7 @@ Examples:
   agy-accounts link --count 5 --dir ~/bin --json";
 
 #[derive(Parser)]
-#[command(name = "agy-accounts", version, about = ABOUT, long_about = LONG_ABOUT)]
+#[command(name = "agy-accounts", version = env!("AGY_VERSION"), about = ABOUT, long_about = LONG_ABOUT)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -354,7 +354,9 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
     };
     println!(
         "daemon: running (pid {}, version {}, handovers {})",
-        r.daemon_pid, r.version, r.handovers
+        r.daemon_pid,
+        r.display_version.as_deref().unwrap_or(&r.version),
+        r.handovers
     );
     if r.accounts.is_empty() {
         println!("no accounts mounted");

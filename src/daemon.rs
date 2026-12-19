@@ -597,6 +597,7 @@ impl Daemon {
         StatusReport {
             daemon_pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            display_version: Some(env!("AGY_VERSION").to_owned()),
             handovers: self.handovers,
             accounts: accounts
                 .into_iter()

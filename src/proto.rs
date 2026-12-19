@@ -65,6 +65,9 @@ pub struct StatusReport {
     pub daemon_pid: u32,
     #[serde(default)]
     pub version: String,
+    /// Older daemons report only the package version.
+    #[serde(default)]
+    pub display_version: Option<String>,
     #[serde(default)]
     pub handovers: u32,
     pub accounts: Vec<AccountStatus>,
