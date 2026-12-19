@@ -270,22 +270,11 @@ fn snap_state(st: &State, fds: &mut Vec<RawFd>) -> FsSnap {
     }
 }
 
-/// Freeze, snapshot and exec the replacement. Returns only on failure, with
-/// the daemon left running as before.
-pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
-    let version = probe_version(exe)?;
-    if version != STATE_VERSION {
-        bail!("new binary uses handover state v{version}, this daemon writes v{STATE_VERSION}");
-    }
-    // Held until exec: no registration, mount change or FUSE request may run,
-    // no instance connection may close (its descriptor number is recorded),
-    // and no child may be spawned while descriptors lose close-on-exec.
-    let _setup = d.setup_lock.lock().unwrap();
-    let mounts = d.mounts.lock().unwrap();
-    let _frozen = d.gate.write().unwrap();
-    let conns_guard = d.conns.lock().unwrap();
-    let _no_spawn = d.spawn_lock.write().unwrap();
-
+fn build_snapshot_locked(
+    d: &Daemon,
+    mounts: &HashMap<u32, Mount>,
+    conns_guard: &HashMap<u64, RawFd>,
+) -> (Snapshot, Vec<RawFd>) {
     let mut fds = vec![d.listener_fd, d.lock_fd.as_raw_fd()];
     let mut mount_snaps = Vec::new();
     let mut gemini_snaps = Vec::new();
@@ -310,7 +299,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
     }
     let conns: Vec<(u64, RawFd)> = conns_guard.iter().map(|(k, v)| (*k, *v)).collect();
     fds.extend(conns.iter().map(|c| c.1));
-    let reservations = d.reservations.lock().unwrap().snapshot();
+    let reservations = d.reservations.lock().unwrap().snapshot_for_handover();
     let snap = Snapshot {
         version: STATE_VERSION,
         handovers: d.handovers + 1,
@@ -322,11 +311,61 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
         conns,
         reservations,
     };
+    (snap, fds)
+}
 
+fn write_snapshot_memfd(snap: &Snapshot) -> Result<File> {
     let memfd = rustix::fs::memfd_create("agy-accounts-handover", rustix::fs::MemfdFlags::empty())?;
     let mut state_file = File::from(memfd);
-    state_file.write_all(&serde_json::to_vec(&snap)?)?;
+    state_file.write_all(&serde_json::to_vec(snap)?)?;
     state_file.seek(SeekFrom::Start(0))?;
+    Ok(state_file)
+}
+
+/// Snapshot a running test daemon through the production handover snapshot path
+/// (duplicating descriptors so both daemons can coexist in the test process).
+#[cfg(test)]
+pub(crate) fn snapshot_for_test(d: &Daemon, new_listener_fd: RawFd, new_lock_fd: RawFd) -> Result<OwnedFd> {
+    let _setup = d.setup_lock.lock().unwrap();
+    let mounts = d.mounts.lock().unwrap();
+    let _frozen = d.gate.write().unwrap();
+    let conns_guard = d.conns.lock().unwrap();
+    let _no_spawn = d.spawn_lock.write().unwrap();
+
+    let (mut snap, _) = build_snapshot_locked(d, &mounts, &conns_guard);
+    snap.listener_fd = new_listener_fd;
+    snap.lock_fd = new_lock_fd;
+    snap.conns = snap
+        .conns
+        .into_iter()
+        .map(|(id, fd)| {
+            let dup = rustix::io::fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(fd) }, 0)
+                .unwrap();
+            (id, std::os::fd::IntoRawFd::into_raw_fd(dup))
+        })
+        .collect();
+    let file = write_snapshot_memfd(&snap)?;
+    Ok(OwnedFd::from(file))
+}
+
+/// Freeze, snapshot and exec the replacement. Returns only on failure, with
+/// the daemon left running as before.
+pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
+    let version = probe_version(exe)?;
+    if version != STATE_VERSION {
+        bail!("new binary uses handover state v{version}, this daemon writes v{STATE_VERSION}");
+    }
+    // Held until exec: no registration, mount change or FUSE request may run,
+    // no instance connection may close (its descriptor number is recorded),
+    // and no child may be spawned while descriptors lose close-on-exec.
+    let _setup = d.setup_lock.lock().unwrap();
+    let mounts = d.mounts.lock().unwrap();
+    let _frozen = d.gate.write().unwrap();
+    let conns_guard = d.conns.lock().unwrap();
+    let _no_spawn = d.spawn_lock.write().unwrap();
+
+    let (snap, fds) = build_snapshot_locked(d, &mounts, &conns_guard);
+    let state_file = write_snapshot_memfd(&snap)?;
 
     for fd in &fds {
         set_cloexec(*fd, false);
@@ -402,6 +441,14 @@ fn notify_resend(fd: BorrowedFd<'_>) {
 
 /// Rebuild the daemon from a handover snapshot in the freshly exec'd process.
 pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListener)> {
+    resume_inner(paths, state_fd, false)
+}
+
+pub(crate) fn resume_inner(
+    paths: Paths,
+    state_fd: RawFd,
+    _skip_mount: bool,
+) -> Result<(Arc<Daemon>, UnixListener)> {
     let mut raw = String::new();
     unsafe { File::from_raw_fd(state_fd) }.read_to_string(&mut raw)?;
     let snap: Snapshot = serde_json::from_str(&raw).context("parse handover state")?;
@@ -533,7 +580,9 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         #[cfg(test)]
         test_poller: None,
         #[cfg(test)]
-        test_skip_mount: false,
+        test_skip_mount: _skip_mount,
+        #[cfg(test)]
+        test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
     });
     for (id, fd) in snap.conns {
         daemon.conns.lock().unwrap().insert(id, fd);
@@ -664,7 +713,7 @@ mod tests {
                 fallback: Vec::new(),
             },
             conns: Vec::new(),
-            reservations: book.snapshot(),
+            reservations: book.snapshot_for_handover(),
         };
         let encoded = serde_json::to_vec(&snap).unwrap();
         let decoded: Snapshot = serde_json::from_slice(&encoded).unwrap();

@@ -2,7 +2,7 @@
 //! mount namespace with the account's FUSE view mounted over
 //! `~/.gemini/antigravity-cli`.
 
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{Access, Mode, OFlags, access, openat};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -85,15 +85,29 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
+fn ensure_executable(path: &Path, label: &str) -> Result<()> {
+    if !path.is_file() {
+        bail!("{label} not found at {}", path.display());
+    }
+    access(path, Access::EXEC_OK)
+        .with_context(|| format!("{label} is not executable: {}", path.display()))?;
+    Ok(())
+}
+
 pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
     if let Some(p) = env::var_os("AGY_BIN") {
-        return Ok(PathBuf::from(p));
+        let path = PathBuf::from(p);
+        ensure_executable(&path, "AGY_BIN")?;
+        return Ok(path);
     }
     let local = paths.home.join(".local/bin/agy");
     if local.is_file() {
+        ensure_executable(&local, "agy")?;
         return Ok(local);
     }
-    find_in_path("agy").ok_or_else(|| anyhow!("agy not found; set AGY_BIN"))
+    let found = find_in_path("agy").ok_or_else(|| anyhow!("agy not found; set AGY_BIN"))?;
+    ensure_executable(&found, "agy")?;
+    Ok(found)
 }
 
 fn mount_helper_path() -> String {
@@ -192,6 +206,8 @@ pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
     }
     crate::home::validate(&paths.home)?;
     let agy = agy_binary(paths)?;
+    let helper = mount_helper_path();
+    ensure_executable(Path::new(&helper), "mount helper (run make install)")?;
     let interactive = select::is_interactive(
         &agy_args,
         std::io::stdin().is_terminal(),
@@ -201,7 +217,7 @@ pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
     run_auto_with_helper(
         paths,
         agy_args,
-        &mount_helper_path(),
+        &helper,
         &agy,
         true,
         interactive,
@@ -219,6 +235,7 @@ pub(crate) fn run_auto_with_helper<W: std::io::Write>(
     err_out: &mut W,
 ) -> Result<i32> {
     let resolved = select::resolve_model(&agy_args, paths)?;
+    ensure_executable(agy, "agy")?;
     let cwd = env::current_dir().context("current directory")?;
     let acquired = match acquire(paths, &resolved, &cwd)? {
         AcquireOutcome::Acquired(a) => a,

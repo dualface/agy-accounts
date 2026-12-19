@@ -78,8 +78,8 @@ impl ModelGroup {
     }
 }
 
-fn valid_fraction(v: f64) -> bool {
-    v.is_finite() && v >= 0.0
+pub fn valid_fraction(v: Option<f64>) -> bool {
+    v.is_some_and(|x| x.is_finite() && (0.0..=1.0).contains(&x))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

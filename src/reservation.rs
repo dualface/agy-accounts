@@ -1,6 +1,8 @@
 //! In-memory 5h quota reservations held by the daemon between `agyc` launches
 //! and the next covering quota refresh, plus handover snapshot types.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::ModelGroup;
@@ -33,10 +35,18 @@ pub struct ReservationBook {
 }
 
 impl ReservationBook {
-    pub fn snapshot(&self) -> ReservationBookSnap {
+    /// Snapshot for live handover: omits transient uncommitted reservations
+    /// that are not yet bound to any instance connection (their in-flight
+    /// `Acquire` RPC ends on `exec`, so the client retries cleanly).
+    pub fn snapshot_for_handover(&self) -> ReservationBookSnap {
         ReservationBookSnap {
             next_id: self.next_id,
-            reservations: self.reservations.clone(),
+            reservations: self
+                .reservations
+                .iter()
+                .filter(|r| r.committed || r.instance_id.is_some())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -48,10 +58,16 @@ impl ReservationBook {
         }
     }
 
-    /// Monotonic watermark captured when a usage poll starts. Only reservations
-    /// with `id <= boundary` existed before that poll started.
-    pub fn snapshot_boundary(&self) -> u64 {
-        self.next_id
+    /// Capture the set of already-committed reservation IDs for `account` at
+    /// the start of a usage poll. Uncommitted reservations (not yet launched)
+    /// and reservations created during the poll are excluded so they cannot be
+    /// cleared by a snapshot taken before those tasks started.
+    pub fn committed_ids(&self, account: u32) -> HashSet<u64> {
+        self.reservations
+            .iter()
+            .filter(|r| r.account == account && r.committed)
+            .map(|r| r.id)
+            .collect()
     }
 
     pub fn reserved_pct(&self, account: u32, group: ModelGroup) -> f64 {
@@ -123,18 +139,19 @@ impl ReservationBook {
         before - self.reservations.len()
     }
 
-    /// Clear reservations for `account` in `covered_groups` registered at or
-    /// before `boundary_id`. Reservations created after `boundary_id` (during
-    /// the poll) or for uncovered groups are preserved.
+    /// Clear reservations for `account` in `covered_groups` that were already
+    /// committed when the poll began (`committed_at_start`).
     pub fn clear_covered(
         &mut self,
         account: u32,
         covered_groups: &[ModelGroup],
-        boundary_id: u64,
+        committed_at_start: &HashSet<u64>,
     ) -> usize {
         let before = self.reservations.len();
         self.reservations.retain(|r| {
-            !(r.account == account && covered_groups.contains(&r.group) && r.id <= boundary_id)
+            !(r.account == account
+                && covered_groups.contains(&r.group)
+                && committed_at_start.contains(&r.id))
         });
         before - self.reservations.len()
     }
@@ -158,46 +175,62 @@ mod tests {
         let mut book = ReservationBook::default();
         let r1 = book.reserve(1, ModelGroup::Gemini, 10.0, 1000);
         let r2 = book.reserve(1, ModelGroup::ThirdParty, 10.0, 1001);
+        let r_uncommitted = book.reserve(1, ModelGroup::Gemini, 10.0, 1002);
         book.bind_instance(r1, 10);
         book.bind_instance(r2, 11);
+        book.bind_instance(r_uncommitted, 13);
         assert!(!book.commit_for_instance(99, r1));
         assert!(book.commit_for_instance(10, r1));
+        assert!(book.commit_for_instance(11, r2));
 
-        let boundary = book.snapshot_boundary();
+        // Poll starts while r1 & r2 are committed and r_uncommitted is not yet launched.
+        let committed_at_start = book.committed_ids(1);
+        assert!(committed_at_start.contains(&r1));
+        assert!(committed_at_start.contains(&r2));
+        assert!(!committed_at_start.contains(&r_uncommitted));
+
+        // During poll: r_uncommitted commits, and a new r3 is created & committed.
+        assert!(book.commit_for_instance(13, r_uncommitted));
         let r3 = book.reserve(1, ModelGroup::Gemini, 10.0, 2000);
         book.bind_instance(r3, 12);
         book.commit_for_instance(12, r3);
 
-        // Only Gemini covered: clears r1 (<= boundary), keeps r2 (3p) and r3 (> boundary).
-        let cleared = book.clear_covered(1, &[ModelGroup::Gemini], boundary);
+        // Only Gemini covered: clears r1, keeps r_uncommitted, r3, and uncovered r2.
+        let cleared = book.clear_covered(1, &[ModelGroup::Gemini], &committed_at_start);
         assert_eq!(cleared, 1);
-        assert!((book.reserved_pct(1, ModelGroup::Gemini) - 10.0).abs() < 1e-9);
+        assert!((book.reserved_pct(1, ModelGroup::Gemini) - 20.0).abs() < 1e-9);
         assert!((book.reserved_pct(1, ModelGroup::ThirdParty) - 10.0).abs() < 1e-9);
 
-        // Uncommitted instance 11 disconnect releases r2; committed instance 12 keeps r3.
-        assert_eq!(book.release_uncommitted_for_instance(11), 1);
+        // Uncommitted disconnect vs committed disconnect.
+        let r4 = book.reserve(1, ModelGroup::ThirdParty, 10.0, 2001);
+        book.bind_instance(r4, 14);
+        assert_eq!(book.release_uncommitted_for_instance(14), 1);
         assert_eq!(book.release_uncommitted_for_instance(12), 0);
-        assert_eq!(book.len(), 1);
 
-        // Duplicate release is a safe no-op.
-        assert!(!book.release_for_instance(11, r2));
+        // Duplicate/wrong-instance release is a safe no-op.
+        assert!(!book.release_for_instance(14, r4));
         assert!(!book.release_for_instance(99, r3));
         assert!(book.release_for_instance(12, r3));
-        assert!(book.is_empty());
+        assert_eq!(book.len(), 2);
     }
 
     #[test]
-    fn snapshot_round_trips_and_advances_next_id() {
+    fn handover_snapshot_excludes_unbound_uncommitted_and_advances_next_id() {
         let mut book = ReservationBook::default();
         let r1 = book.reserve(2, ModelGroup::Gemini, 10.0, 5000);
         book.bind_instance(r1, 42);
         book.commit_for_instance(42, r1);
-        let snap = book.snapshot();
+        let r2 = book.reserve(2, ModelGroup::Gemini, 10.0, 5001);
+        book.bind_instance(r2, 43); // bound but uncommitted -> preserved with its conn
+        let _r_orphan = book.reserve(2, ModelGroup::Gemini, 10.0, 5002); // unbound -> excluded
+
+        let snap = book.snapshot_for_handover();
+        assert_eq!(snap.reservations.len(), 2);
         let json = serde_json::to_vec(&snap).unwrap();
         let mut restored = ReservationBook::restore(serde_json::from_slice(&json).unwrap());
-        assert_eq!(restored.len(), 1);
-        assert!((restored.reserved_pct(2, ModelGroup::Gemini) - 10.0).abs() < 1e-9);
-        let r2 = restored.reserve(2, ModelGroup::Gemini, 10.0, 6000);
-        assert!(r2 > r1);
+        assert_eq!(restored.len(), 2);
+        assert!((restored.reserved_pct(2, ModelGroup::Gemini) - 20.0).abs() < 1e-9);
+        let r_next = restored.reserve(2, ModelGroup::Gemini, 10.0, 6000);
+        assert!(r_next > _r_orphan);
     }
 }

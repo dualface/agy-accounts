@@ -62,7 +62,7 @@ pub fn needs_refresh(record: Option<&Record>, group: ModelGroup, now: Timestamp)
         return true;
     }
     let Some((weekly, five_h)) = group.extract_buckets(&rec.groups) else {
-        return false;
+        return true;
     };
     for reset in [weekly.reset_time.as_deref(), five_h.reset_time.as_deref()]
         .into_iter()
@@ -214,8 +214,8 @@ pub fn evaluate(
         let rec = input.usage.as_ref();
         let last_success_at = rec.and_then(|r| r.last_success_at.clone());
         let extracted = rec.and_then(|r| resolved.group.extract_buckets(&r.groups));
-        let weekly_pct = extracted.map(|(w, _)| w.remaining_fraction * 100.0);
-        let five_h_pct = extracted.map(|(_, f)| f.remaining_fraction * 100.0);
+        let weekly_pct = extracted.and_then(|(w, _)| w.remaining_fraction).map(|v| v * 100.0);
+        let five_h_pct = extracted.and_then(|(_, f)| f.remaining_fraction).map(|v| v * 100.0);
         let weekly_reset = extracted.and_then(|(w, _)| w.reset_time.clone());
         let five_h_reset = extracted.and_then(|(_, f)| f.reset_time.clone());
         let available_5h_pct = five_h_pct.map(|f| (f - input.reserved_5h_pct).max(0.0));
@@ -297,26 +297,29 @@ pub fn evaluate(
 
         let weekly_ok = w_pct > 0.0 && (w_pct + PCT_EPS >= policy.min_weekly);
         let five_h_ok = (f_pct - input.reserved_5h_pct + PCT_EPS) >= policy.task_5h;
-        if !weekly_ok {
+        if !weekly_ok || !five_h_ok {
             quota_insufficient_count += 1;
-            note_recovery(parse_ts(weekly_reset.as_deref()));
-            eval.reason = if w_pct <= 0.0 {
-                "weekly quota exhausted (0%)".to_string()
-            } else {
-                format!(
-                    "weekly {} below minimum {}",
-                    format_pct(w_pct),
-                    format_pct(policy.min_weekly)
-                )
+            let recovery = match (!weekly_ok, !five_h_ok) {
+                (true, true) => parse_ts(weekly_reset.as_deref())
+                    .zip(parse_ts(five_h_reset.as_deref()))
+                    .map(|(w, f)| w.max(f)),
+                (true, false) => parse_ts(weekly_reset.as_deref()),
+                (false, true) => parse_ts(five_h_reset.as_deref()),
+                (false, false) => None,
             };
-            evals.push(eval);
-            continue;
-        }
-        if !five_h_ok {
-            quota_insufficient_count += 1;
-            note_recovery(parse_ts(five_h_reset.as_deref()));
-            let avail = (f_pct - input.reserved_5h_pct).max(0.0);
-            eval.reason = if input.reserved_5h_pct > 0.0 {
+            note_recovery(recovery);
+            eval.reason = if !weekly_ok {
+                if w_pct <= 0.0 {
+                    "weekly quota exhausted (0%)".to_string()
+                } else {
+                    format!(
+                        "weekly {} below minimum {}",
+                        format_pct(w_pct),
+                        format_pct(policy.min_weekly)
+                    )
+                }
+            } else if input.reserved_5h_pct > 0.0 {
+                let avail = (f_pct - input.reserved_5h_pct).max(0.0);
                 format!(
                     "5h available {} ({} - {} reserved) below task_5h {}",
                     format_pct(avail),
@@ -683,295 +686,5 @@ pub fn render_preview(report: &SelectionReport) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::usage::{Bucket, Group};
-
-    fn ts(s: &str) -> Timestamp {
-        s.parse::<Timestamp>().unwrap()
-    }
-
-    fn gemini_record(
-        account: u32,
-        polled_at: &str,
-        ok: bool,
-        w: (f64, Option<&str>),
-        f: (f64, Option<&str>),
-    ) -> Record {
-        Record {
-            account,
-            polled_at: polled_at.into(),
-            ok,
-            error: (!ok).then(|| "poll failed".into()),
-            last_success_at: Some(polled_at.into()),
-            groups: vec![Group {
-                name: "Gemini Models".into(),
-                buckets: vec![
-                    Bucket {
-                        id: "gemini-weekly".into(),
-                        name: "Weekly".into(),
-                        window: "weekly".into(),
-                        remaining_fraction: w.0,
-                        reset_time: w.1.map(str::to_string),
-                    },
-                    Bucket {
-                        id: "gemini-5h".into(),
-                        name: "5h".into(),
-                        window: "5h".into(),
-                        remaining_fraction: f.0,
-                        reset_time: f.1.map(str::to_string),
-                    },
-                ],
-            }],
-        }
-    }
-
-    fn resolved_gemini() -> ResolvedModel {
-        ResolvedModel {
-            model: "gemini-4-neon-high".into(),
-            source: "--model".into(),
-            group: ModelGroup::Gemini,
-        }
-    }
-
-    #[test]
-    fn threshold_boundaries_and_rounding_vs_raw_fraction() {
-        let now = ts("2026-12-19T10:00:00Z");
-        let p20 = PlanPolicy {
-            min_weekly: 0.0,
-            task_5h: 10.0,
-        };
-        let p_min14 = PlanPolicy {
-            min_weekly: 14.0,
-            task_5h: 10.0,
-        };
-        let mk = |account, policy, w, f, reserved| CandidateInput {
-            account,
-            alias: None,
-            logged_in: true,
-            plan_name: Some("20x".into()),
-            plan_policy: Some(policy),
-            usage: Some(gemini_record(
-                account,
-                "2026-12-19T09:55:00Z",
-                true,
-                (w, Some("2026-12-20T00:00:00Z")),
-                (f, Some("2026-12-19T12:00:00Z")),
-            )),
-            reserved_5h_pct: reserved,
-            running_instances: 0,
-        };
-
-        let inputs = vec![
-            mk(1, p20, 0.0, 0.8, 0.0),      // weekly == 0 rejected even with min_weekly == 0
-            mk(2, p20, 0.5, 0.099, 0.0),    // 9.9% displays as 10% -> still rejected
-            mk(3, p_min14, 0.1399, 0.8, 0.0), // 13.99% displays as 14% -> rejected
-            mk(4, p20, 0.004, 0.30, 20.0),  // 0.4% > 0 and 30% - 20% == 10% -> eligible
-        ];
-        let report = evaluate(&resolved_gemini(), &inputs, now);
-        assert_eq!(report.selected.as_ref().map(|s| s.account), Some(4));
-        assert!(!report.candidates[0].eligible);
-        assert!(!report.candidates[1].eligible);
-        assert!(!report.candidates[2].eligible);
-        assert!(report.candidates[3].eligible);
-    }
-
-    #[test]
-    fn tie_breaking_and_missing_reset_ordering() {
-        let now = ts("2026-12-19T10:00:00Z");
-        let p20 = PlanPolicy {
-            min_weekly: 0.0,
-            task_5h: 10.0,
-        };
-        let mk = |acc: u32, w_r: Option<&str>, f_r: Option<&str>, inst: usize| CandidateInput {
-            account: acc,
-            alias: None,
-            logged_in: true,
-            plan_name: Some("20x".into()),
-            plan_policy: Some(p20),
-            usage: Some(gemini_record(
-                acc,
-                "2026-12-19T09:55:00Z",
-                true,
-                (0.5, w_r),
-                (0.8, f_r),
-            )),
-            reserved_5h_pct: 0.0,
-            running_instances: inst,
-        };
-
-        // Earlier weekly wins even if 5h resets later and has more instances.
-        let r = evaluate(
-            &resolved_gemini(),
-            &[
-                mk(
-                    1,
-                    Some("2026-12-21T00:00:00Z"),
-                    Some("2026-12-19T11:00:00Z"),
-                    0,
-                ),
-                mk(
-                    2,
-                    Some("2026-12-20T00:00:00Z"),
-                    Some("2026-12-19T14:00:00Z"),
-                    5,
-                ),
-                mk(3, None, Some("2026-12-19T10:30:00Z"), 0),
-            ],
-            now,
-        );
-        assert_eq!(r.selected.unwrap().account, 2);
-
-        // Missing weekly reset sorts after known weekly reset.
-        let r = evaluate(
-            &resolved_gemini(),
-            &[
-                mk(1, None, Some("2026-12-19T11:00:00Z"), 0),
-                mk(2, Some("2026-12-25T00:00:00Z"), None, 3),
-            ],
-            now,
-        );
-        assert_eq!(r.selected.unwrap().account, 2);
-
-        // Same weekly reset -> earliest 5h reset wins (None after Some).
-        let r = evaluate(
-            &resolved_gemini(),
-            &[
-                mk(1, Some("2026-12-20T00:00:00Z"), None, 0),
-                mk(
-                    2,
-                    Some("2026-12-20T00:00:00Z"),
-                    Some("2026-12-19T12:00:00Z"),
-                    2,
-                ),
-                mk(
-                    3,
-                    Some("2026-12-20T00:00:00Z"),
-                    Some("2026-12-19T11:00:00Z"),
-                    4,
-                ),
-            ],
-            now,
-        );
-        assert_eq!(r.selected.unwrap().account, 3);
-
-        // Same weekly + 5h -> fewest instances -> lowest account number.
-        let r = evaluate(
-            &resolved_gemini(),
-            &[
-                mk(
-                    5,
-                    Some("2026-12-20T00:00:00Z"),
-                    Some("2026-12-19T11:00:00Z"),
-                    2,
-                ),
-                mk(
-                    4,
-                    Some("2026-12-20T00:00:00Z"),
-                    Some("2026-12-19T11:00:00Z"),
-                    1,
-                ),
-                mk(
-                    2,
-                    Some("2026-12-20T00:00:00Z"),
-                    Some("2026-12-19T11:00:00Z"),
-                    1,
-                ),
-            ],
-            now,
-        );
-        assert_eq!(r.selected.unwrap().account, 2);
-    }
-
-    #[test]
-    fn cache_freshness_and_reset_crossing() {
-        let now = ts("2026-12-19T10:20:00Z");
-        assert!(needs_refresh(None, ModelGroup::Gemini, now));
-
-        let fresh = gemini_record(
-            1,
-            "2026-12-19T10:00:00Z",
-            true,
-            (0.5, Some("2026-12-20T00:00:00Z")),
-            (0.8, Some("2026-12-19T11:00:00Z")),
-        );
-        assert!(!needs_refresh(Some(&fresh), ModelGroup::Gemini, now));
-
-        let stale = gemini_record(
-            1,
-            "2026-12-19T09:59:59Z",
-            true,
-            (0.5, Some("2026-12-20T00:00:00Z")),
-            (0.8, Some("2026-12-19T11:00:00Z")),
-        );
-        assert!(needs_refresh(Some(&stale), ModelGroup::Gemini, now));
-
-        let crossed = gemini_record(
-            1,
-            "2026-12-19T10:15:00Z",
-            true,
-            (0.5, Some("2026-12-20T00:00:00Z")),
-            (0.1, Some("2026-12-19T10:20:00Z")),
-        );
-        assert!(needs_refresh(Some(&crossed), ModelGroup::Gemini, now));
-
-        let recent_fail = gemini_record(
-            1,
-            "2026-12-19T10:15:00Z",
-            false,
-            (0.5, Some("2026-12-20T00:00:00Z")),
-            (0.8, Some("2026-12-19T11:00:00Z")),
-        );
-        assert!(!needs_refresh(Some(&recent_fail), ModelGroup::Gemini, now));
-    }
-
-    #[test]
-    fn no_candidate_recovery_estimate_and_classification() {
-        let now = ts("2026-12-19T10:00:00Z");
-        let p20 = PlanPolicy {
-            min_weekly: 0.0,
-            task_5h: 10.0,
-        };
-        let inputs = vec![
-            CandidateInput {
-                account: 1,
-                alias: Some("work".into()),
-                logged_in: true,
-                plan_name: Some("20x".into()),
-                plan_policy: Some(p20),
-                usage: Some(gemini_record(
-                    1,
-                    "2026-12-19T09:55:00Z",
-                    true,
-                    (0.0, Some("2026-12-21T00:00:00Z")),
-                    (0.9, Some("2026-12-19T10:30:00Z")),
-                )),
-                reserved_5h_pct: 0.0,
-                running_instances: 0,
-            },
-            CandidateInput {
-                account: 2,
-                alias: Some("home".into()),
-                logged_in: true,
-                plan_name: Some("20x".into()),
-                plan_policy: Some(p20),
-                usage: Some(gemini_record(
-                    2,
-                    "2026-12-19T09:55:00Z",
-                    true,
-                    (0.5, Some("2026-12-22T00:00:00Z")),
-                    (0.05, Some("2026-12-19T11:15:00Z")),
-                )),
-                reserved_5h_pct: 0.0,
-                running_instances: 0,
-            },
-        ];
-        let report = evaluate(&resolved_gemini(), &inputs, now);
-        assert!(report.selected.is_none());
-        assert_eq!(report.failure_kind, Some(FailureKind::QuotaInsufficient));
-        assert_eq!(
-            report.estimated_recovery_at.as_deref(),
-            Some("2026-12-19T11:15:00Z")
-        );
-    }
-}
+#[path = "select_tests.rs"]
+mod tests;

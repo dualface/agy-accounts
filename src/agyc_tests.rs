@@ -1,11 +1,11 @@
 //! End-to-end tests for `agyc`, daemon atomic reservations, on-demand refresh,
-//! handover state continuity, manual `agy-N` regression, and CLI subcommands.
+//! handover state continuity, manual `agy-N` regression, and IPC validation.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::BufReader;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -18,6 +18,7 @@ use jiff::Timestamp;
 
 use crate::alias;
 use crate::daemon::{Daemon, TestPoller};
+use crate::handover;
 use crate::launcher::{self, AcquireOutcome};
 use crate::model::{ModelGroup, ResolvedModel};
 use crate::paths::Paths;
@@ -31,10 +32,7 @@ static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_paths(tag: &str) -> Paths {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let home = std::env::temp_dir().join(format!(
-        "agyc-it-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+    let home = std::env::temp_dir().join(format!("agyc-it-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     let root = home.join(".agy-accounts");
     let runtime = root.join("run");
@@ -66,8 +64,14 @@ fn write_usage(paths: &Paths, rec: &Record) {
     .unwrap();
 }
 
-fn full_groups(g_w: f64, g_5h: f64, tp_w: f64, tp_5h: f64) -> Vec<Group> {
-    let future_w = Timestamp::from_second(Timestamp::now().as_second() + 4 * 86400)
+fn full_groups_with_resets(
+    g_w: f64,
+    g_5h: f64,
+    tp_w: f64,
+    tp_5h: f64,
+    w_offset_secs: i64,
+) -> Vec<Group> {
+    let future_w = Timestamp::from_second(Timestamp::now().as_second() + w_offset_secs)
         .unwrap()
         .to_string();
     let future_5h = Timestamp::from_second(Timestamp::now().as_second() + 3600)
@@ -81,14 +85,14 @@ fn full_groups(g_w: f64, g_5h: f64, tp_w: f64, tp_5h: f64) -> Vec<Group> {
                     id: "gemini-weekly".into(),
                     name: "Weekly".into(),
                     window: "weekly".into(),
-                    remaining_fraction: g_w,
+                    remaining_fraction: Some(g_w),
                     reset_time: Some(future_w.clone()),
                 },
                 Bucket {
                     id: "gemini-5h".into(),
                     name: "5h".into(),
                     window: "5h".into(),
-                    remaining_fraction: g_5h,
+                    remaining_fraction: Some(g_5h),
                     reset_time: Some(future_5h.clone()),
                 },
             ],
@@ -100,19 +104,23 @@ fn full_groups(g_w: f64, g_5h: f64, tp_w: f64, tp_5h: f64) -> Vec<Group> {
                     id: "3p-weekly".into(),
                     name: "Weekly".into(),
                     window: "weekly".into(),
-                    remaining_fraction: tp_w,
+                    remaining_fraction: Some(tp_w),
                     reset_time: Some(future_w),
                 },
                 Bucket {
                     id: "3p-5h".into(),
                     name: "5h".into(),
                     window: "5h".into(),
-                    remaining_fraction: tp_5h,
+                    remaining_fraction: Some(tp_5h),
                     reset_time: Some(future_5h),
                 },
             ],
         },
     ]
+}
+
+fn full_groups(g_w: f64, g_5h: f64, tp_w: f64, tp_5h: f64) -> Vec<Group> {
+    full_groups_with_resets(g_w, g_5h, tp_w, tp_5h, 4 * 86400)
 }
 
 fn fresh_record(account: u32, groups: Vec<Group>) -> Record {
@@ -161,7 +169,13 @@ impl TestDaemon {
             refresh_wait_timeout: refresh_timeout,
             test_poller: poller,
             test_skip_mount: true,
+            test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
         });
+        Self::spawn_loops(Arc::clone(&daemon), listener);
+        Self { daemon, paths }
+    }
+
+    fn spawn_loops(daemon: Arc<Daemon>, listener: UnixListener) {
         let accept_d = Arc::clone(&daemon);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -173,7 +187,6 @@ impl TestDaemon {
         });
         let poll_d = Arc::clone(&daemon);
         thread::spawn(move || usage::poll_loop(poll_d));
-        Self { daemon, paths }
     }
 }
 
@@ -215,14 +228,12 @@ fn concurrent_acquire_caps_at_three_and_cross_group_is_independent() {
         Duration::from_secs(2),
     );
 
-    // Preview does not reserve.
     let preview =
         launcher::preview_select(&paths, &resolved("gemini-4-neon-high", ModelGroup::Gemini))
             .unwrap();
     assert_eq!(preview.selected.as_ref().map(|s| s.account), Some(1));
     assert!(td.daemon.reservations.lock().unwrap().is_empty());
 
-    // 6 concurrent Gemini launches against 32% 5h (task_5h = 10%): at most 3 accepted.
     let barrier = Arc::new(Barrier::new(6));
     let mut handles = Vec::new();
     for _ in 0..6 {
@@ -261,7 +272,6 @@ fn concurrent_acquire_caps_at_three_and_cross_group_is_independent() {
     assert_eq!(kept.len(), 3);
     assert_eq!(failed, 3);
 
-    // Claude/GPT (3p) is independent of Gemini reservations on the same account.
     let tp = launcher::acquire(
         &paths,
         &resolved("claude-sonnet-5-5-high", ModelGroup::ThirdParty),
@@ -280,7 +290,6 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     mark_logged_in(&paths, 1);
     alias::set(&paths, 1, "work").unwrap();
     plan::set(&paths, 1, "20x").unwrap();
-    // 15% 5h allows only 1 launch at 10% task_5h.
     write_usage(&paths, &fresh_record(1, full_groups(0.5, 0.15, 0.5, 0.5)));
     fs::write(
         paths.real.join("settings.json"),
@@ -288,7 +297,6 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     )
     .unwrap();
 
-    // Fake agy script: echoes JSON to stdout and records received argv.
     let bin_dir = paths.home.join(".local/bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let args_log = paths.home.join("args.log");
@@ -300,12 +308,8 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
             log = args_log.display()
         ),
     );
-    // Helper shim mimics agy-mount: strips `<account> <pid>`, execs `<agy> <args...>`.
     let fake_helper = paths.home.join("fake-helper.sh");
-    write_executable(
-        &fake_helper,
-        "#!/bin/sh\nshift 2\nexec \"$@\"\n",
-    );
+    write_executable(&fake_helper, "#!/bin/sh\nshift 2\nexec \"$@\"\n");
 
     let td = TestDaemon::start(
         paths.clone(),
@@ -314,7 +318,22 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
         Duration::from_secs(2),
     );
 
-    // 1) Spawn failure releases reservation immediately.
+    // 0) Missing or non-executable agy binary fails BEFORE acquiring any reservation.
+    let missing_agy = bin_dir.join("missing-agy");
+    let mut err_buf = Vec::new();
+    let res = launcher::run_auto_with_helper(
+        &paths,
+        vec![OsString::from("-c")],
+        fake_helper.to_str().unwrap(),
+        &missing_agy,
+        false,
+        true,
+        &mut err_buf,
+    );
+    assert!(res.is_err());
+    assert!(td.daemon.reservations.lock().unwrap().is_empty());
+
+    // 1) Helper spawn failure releases reservation immediately.
     let missing_helper = paths.home.join("does-not-exist-helper");
     let mut err_buf = Vec::new();
     let res = launcher::run_auto_with_helper(
@@ -331,8 +350,7 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
         td.daemon.reservations.lock().unwrap().is_empty()
     }));
 
-    // 2) Non-interactive launch succeeds with clean stdout/stderr, forwards args,
-    //    and retains reservation after normal exit.
+    // 2) Non-interactive launch succeeds cleanly, forwards args, retains reservation on exit.
     let mut err_buf = Vec::new();
     let code = launcher::run_auto_with_helper(
         &paths,
@@ -359,7 +377,6 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     assert!(logged.contains("trustedWorkspaces"));
     assert!(logged.contains("-p\nhello\n--output-format\njson\n--model\ngemini-4-neon-high\n"));
 
-    // Reservation retained after normal exit, so a second launch on 15% 5h fails.
     assert_eq!(td.daemon.reservations.lock().unwrap().len(), 1);
     let mut err_buf2 = Vec::new();
     let code2 = launcher::run_auto_with_helper(
@@ -373,10 +390,11 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     )
     .unwrap();
     assert_eq!(code2, 1);
-    let err_text = String::from_utf8(err_buf2).unwrap();
-    assert!(err_text.contains("estimated earliest recovery"));
+    assert!(String::from_utf8(err_buf2)
+        .unwrap()
+        .contains("estimated earliest recovery"));
 
-    // 3) Interactive launch prints one concise line to stderr and propagates exit code.
+    // 3) Interactive launch prints 1 line to stderr and propagates exit code.
     let exit42_agy = bin_dir.join("agy-exit42");
     write_executable(&exit42_agy, "#!/bin/sh\nexit 42\n");
     write_usage(&paths, &fresh_record(1, full_groups(0.5, 0.5, 0.5, 0.5)));
@@ -415,26 +433,15 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
 }
 
 #[test]
-fn refresh_deduplicates_handles_failure_and_preserves_in_flight_reservations() {
+fn refresh_deduplicates_refreshes_missing_group_and_preserves_uncommitted_interleaving() {
     let paths = temp_paths("refresh-interleave");
     mark_logged_in(&paths, 1);
     plan::set(&paths, 1, "20x").unwrap();
 
-    // Start with stale (>20m) snapshot so on-demand refresh is triggered.
-    let old_ts = Timestamp::from_second(Timestamp::now().as_second() - 25 * 60)
-        .unwrap()
-        .to_string();
-    write_usage(
-        &paths,
-        &Record {
-            account: 1,
-            polled_at: old_ts.clone(),
-            ok: true,
-            error: None,
-            last_success_at: Some(old_ts),
-            groups: full_groups(0.5, 0.5, 0.5, 0.5),
-        },
-    );
+    // Start with fresh Gemini-only snapshot (missing 3p) and 15% Gemini 5h.
+    let mut gemini_only = full_groups(0.6, 0.15, 0.6, 0.5);
+    gemini_only.truncate(1);
+    write_usage(&paths, &fresh_record(1, gemini_only));
 
     let poll_calls = Arc::new(AtomicUsize::new(0));
     let poll_started = Arc::new((Mutex::new(false), Condvar::new()));
@@ -455,64 +462,73 @@ fn refresh_deduplicates_handles_failure_and_preserves_in_flight_reservations() {
             let guard = release_c.0.lock().unwrap();
             drop(release_c.1.wait_while(guard, |ok| !*ok).unwrap());
         }
-        // Return ONLY Gemini buckets so 3p reservation is uncovered and preserved!
-        let mut groups = full_groups(0.6, 0.4, 0.6, 0.4);
-        groups.truncate(1);
-        Ok(groups)
+        // Return full Gemini (15% 5h, pre-launch snapshot) + 3p (50% 5h).
+        Ok(full_groups(0.6, 0.15, 0.6, 0.5))
     });
 
-    // Seed pre-existing committed reservations: 10% Gemini + 10% 3p.
+    // Seed pre-existing committed 3p reservation (10%) to verify covered clearing.
     let mut init_book = ReservationBook::default();
-    let pre_g = init_book.reserve(1, ModelGroup::Gemini, 10.0, 100);
-    init_book.bind_instance(pre_g, 1);
-    init_book.commit_for_instance(1, pre_g);
-    let pre_tp = init_book.reserve(1, ModelGroup::ThirdParty, 10.0, 101);
-    init_book.bind_instance(pre_tp, 2);
-    init_book.commit_for_instance(2, pre_tp);
+    let pre_tp = init_book.reserve(1, ModelGroup::ThirdParty, 10.0, 100);
+    init_book.bind_instance(pre_tp, 1);
+    init_book.commit_for_instance(1, pre_tp);
 
     let td = TestDaemon::start(
         paths.clone(),
         Some(poller),
-        init_book.snapshot(),
+        init_book.snapshot_for_handover(),
         Duration::from_secs(5),
     );
 
-    // Trigger 2 concurrent previews -> both coalesce onto 1 poll.
+    // Acquire Gemini slot (UNCOMMITTED yet!) before the 3p refresh starts.
+    let AcquireOutcome::Acquired(mut pending_gemini) = launcher::acquire(
+        &paths,
+        &resolved("gemini-4-neon-high", ModelGroup::Gemini),
+        &paths.home,
+    )
+    .unwrap()
+    else {
+        panic!("expected Gemini acquire to succeed");
+    };
+
+    // Now request 3p concurrently (2 callers): missing 3p buckets trigger 1 coalesced refresh.
     let p1 = paths.clone();
     let t1 = thread::spawn(move || {
-        launcher::preview_select(&p1, &resolved("gemini-4-neon-high", ModelGroup::Gemini))
+        launcher::preview_select(&p1, &resolved("claude-sonnet-5-5-high", ModelGroup::ThirdParty))
     });
     let p2 = paths.clone();
     let t2 = thread::spawn(move || {
-        launcher::preview_select(&p2, &resolved("gemini-4-neon-high", ModelGroup::Gemini))
+        launcher::preview_select(&p2, &resolved("claude-sonnet-5-5-high", ModelGroup::ThirdParty))
     });
 
-    // Wait until poll is in-flight, then add a new Gemini reservation DURING the poll.
+    // Wait until poll has started (capturing committed_at_start BEFORE Gemini commits!).
     {
         let guard = poll_started.0.lock().unwrap();
-        let _ = poll_started
-            .1
-            .wait_timeout_while(guard, Duration::from_secs(3), |s| !*s)
-            .unwrap();
+        drop(
+            poll_started
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(3), |s| !*s)
+                .unwrap(),
+        );
     }
-    let during_g = td
-        .daemon
-        .reservations
-        .lock()
-        .unwrap()
-        .reserve(1, ModelGroup::Gemini, 10.0, 500);
-    td.daemon
-        .reservations
-        .lock()
-        .unwrap()
-        .bind_instance(during_g, 3);
-    td.daemon
-        .reservations
-        .lock()
-        .unwrap()
-        .commit_for_instance(3, during_g);
 
-    // Release poll to succeed (Gemini-only response).
+    // Commit pending Gemini reservation DURING the poll.
+    proto::send(
+        &mut pending_gemini.conn.0,
+        &Request::CommitReservation {
+            reservation_id: pending_gemini.reservation_id,
+        },
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        td.daemon
+            .reservations
+            .lock()
+            .unwrap()
+            .committed_ids(1)
+            .contains(&pending_gemini.reservation_id)
+    }));
+
+    // Release poll: publishes Gemini 15% + 3p 50%.
     {
         let mut r = poll_release.0.lock().unwrap();
         *r = true;
@@ -522,35 +538,178 @@ fn refresh_deduplicates_handles_failure_and_preserves_in_flight_reservations() {
     let r2 = t2.join().unwrap().unwrap();
     assert_eq!(r1.selected.as_ref().map(|s| s.account), Some(1));
     assert_eq!(r2.selected.as_ref().map(|s| s.account), Some(1));
-    assert_eq!(poll_calls.load(Ordering::SeqCst), 1, "concurrent refreshes must coalesce");
+    assert_eq!(poll_calls.load(Ordering::SeqCst), 1, "refreshes must coalesce");
 
-    // Pre-boundary Gemini cleared, during-poll Gemini kept (10%), uncovered 3p kept (10%).
+    // Pre-existing committed 3p cleared (0%), while uncommitted-at-poll-start Gemini
+    // reservation MUST be retained (10%) so another Gemini acquire on 15% is rejected!
     {
         let book = td.daemon.reservations.lock().unwrap();
+        assert!((book.reserved_pct(1, ModelGroup::ThirdParty) - 0.0).abs() < 1e-9);
         assert!((book.reserved_pct(1, ModelGroup::Gemini) - 10.0).abs() < 1e-9);
-        assert!((book.reserved_pct(1, ModelGroup::ThirdParty) - 10.0).abs() < 1e-9);
     }
+    let dup = launcher::acquire(
+        &paths,
+        &resolved("gemini-4-neon-high", ModelGroup::Gemini),
+        &paths.home,
+    )
+    .unwrap();
+    assert!(matches!(dup, AcquireOutcome::Failed(_)));
 
-    // Now simulate a failed poll: reservations MUST be preserved.
-    let boundary = td.daemon.reservations.lock().unwrap().snapshot_boundary();
-    usage::publish_poll_result(&td.daemon, 1, boundary, Err(anyhow::anyhow!("boom"))).unwrap();
-    {
-        let book = td.daemon.reservations.lock().unwrap();
-        assert!((book.reserved_pct(1, ModelGroup::Gemini) - 10.0).abs() < 1e-9);
-        assert!((book.reserved_pct(1, ModelGroup::ThirdParty) - 10.0).abs() < 1e-9);
-    }
-    // Failed latest poll excludes the account.
+    // Failed poll preserves reservations and excludes the account.
+    let committed = td.daemon.reservations.lock().unwrap().committed_ids(1);
+    usage::publish_poll_result(&td.daemon, 1, &committed, Err(anyhow::anyhow!("boom"))).unwrap();
+    assert!(
+        (td.daemon
+            .reservations
+            .lock()
+            .unwrap()
+            .reserved_pct(1, ModelGroup::Gemini)
+            - 10.0)
+            .abs()
+            < 1e-9
+    );
     let failed_preview =
         launcher::preview_select(&paths, &resolved("gemini-4-neon-high", ModelGroup::Gemini))
             .unwrap();
     assert!(failed_preview.selected.is_none());
 
+    drop(pending_gemini);
     fs::remove_dir_all(&paths.home).unwrap();
 }
 
 #[test]
-fn handover_retains_reservations_for_subsequent_allocations() {
-    let paths = temp_paths("handover");
+fn multi_account_slow_refresh_scales_budget_and_times_out_explicitly() {
+    let paths = temp_paths("refresh-budget");
+    mark_logged_in(&paths, 1);
+    mark_logged_in(&paths, 2);
+    plan::set(&paths, 1, "20x").unwrap();
+    plan::set(&paths, 2, "20x").unwrap();
+
+    // Account 1 sleeps 250ms (later weekly reset); Account 2 sleeps 250ms (earlier weekly reset).
+    // Total 500ms > single per_account_timeout (350ms), < 2 * 350ms scaled budget.
+    let poller: TestPoller = Arc::new(|acc| {
+        thread::sleep(Duration::from_millis(250));
+        if acc == 1 {
+            Ok(full_groups_with_resets(0.5, 0.8, 0.5, 0.8, 5 * 86400))
+        } else {
+            Ok(full_groups_with_resets(0.5, 0.8, 0.5, 0.8, 2 * 86400))
+        }
+    });
+    let _td = TestDaemon::start(
+        paths.clone(),
+        Some(poller),
+        ReservationBookSnap::default(),
+        Duration::from_millis(350),
+    );
+    let report =
+        launcher::preview_select(&paths, &resolved("gemini-4-neon-high", ModelGroup::Gemini))
+            .unwrap();
+    assert_eq!(report.selected.as_ref().map(|s| s.account), Some(2));
+
+    // When a poller exceeds the scaled budget, daemon returns an explicit timeout error.
+    let paths_to = temp_paths("refresh-timeout");
+    mark_logged_in(&paths_to, 1);
+    plan::set(&paths_to, 1, "20x").unwrap();
+    let slow: TestPoller = Arc::new(|_| {
+        thread::sleep(Duration::from_millis(400));
+        Ok(full_groups(0.5, 0.8, 0.5, 0.8))
+    });
+    let _td_to = TestDaemon::start(
+        paths_to.clone(),
+        Some(slow),
+        ReservationBookSnap::default(),
+        Duration::from_millis(80),
+    );
+    let err =
+        launcher::preview_select(&paths_to, &resolved("gemini-4-neon-high", ModelGroup::Gemini))
+            .unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+
+    fs::remove_dir_all(&paths.home).unwrap();
+    fs::remove_dir_all(&paths_to.home).unwrap();
+}
+
+#[test]
+fn invalid_missing_and_out_of_range_fractions_never_clear_reservations_or_allocate() {
+    let paths = temp_paths("invalid-frac");
+    mark_logged_in(&paths, 1);
+    plan::set(&paths, 1, "20x").unwrap();
+
+    let mut init_book = ReservationBook::default();
+    let r = init_book.reserve(1, ModelGroup::Gemini, 10.0, 100);
+    init_book.bind_instance(r, 1);
+    init_book.commit_for_instance(1, r);
+
+    let td = TestDaemon::start(
+        paths.clone(),
+        None,
+        init_book.snapshot_for_handover(),
+        Duration::from_secs(2),
+    );
+
+    // 1) null / missing remaining_fraction -> parsed as None, does NOT clear reservation or allocate.
+    let raw_null = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+        {"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5},
+        {"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":null}]}]}}}"#;
+    let parsed_null = usage::parse_usage(raw_null).unwrap();
+    assert_eq!(parsed_null[0].buckets[1].remaining_fraction, None);
+    let committed = td.daemon.reservations.lock().unwrap().committed_ids(1);
+    usage::publish_poll_result(&td.daemon, 1, &committed, Ok(parsed_null)).unwrap();
+    assert!(
+        (td.daemon
+            .reservations
+            .lock()
+            .unwrap()
+            .reserved_pct(1, ModelGroup::Gemini)
+            - 10.0)
+            .abs()
+            < 1e-9
+    );
+
+    // 2) > 1.0 remaining_fraction -> rejected as invalid, does NOT clear reservation or allocate.
+    let raw_over = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+        {"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5},
+        {"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":1.2}]}]}}}"#;
+    let parsed_over = usage::parse_usage(raw_over).unwrap();
+    usage::publish_poll_result(&td.daemon, 1, &committed, Ok(parsed_over)).unwrap();
+    assert!(
+        (td.daemon
+            .reservations
+            .lock()
+            .unwrap()
+            .reserved_pct(1, ModelGroup::Gemini)
+            - 10.0)
+            .abs()
+            < 1e-9
+    );
+    let eval_over = crate::select::evaluate(
+        &resolved("gemini-4-neon-high", ModelGroup::Gemini),
+        &crate::select::collect_candidates(
+            &paths,
+            &plan::PlanConfig::defaults(),
+            ModelGroup::Gemini,
+            &td.daemon.reservations.lock().unwrap(),
+            &HashMap::new(),
+        ),
+        Timestamp::now(),
+    );
+    assert!(eval_over.selected.is_none());
+
+    // 3) Real 0.0 remaining_fraction -> valid [0, 1], DOES clear reservation, rejects allocation.
+    let raw_zero = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+        {"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5},
+        {"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.0}]}]}}}"#;
+    let parsed_zero = usage::parse_usage(raw_zero).unwrap();
+    assert_eq!(parsed_zero[0].buckets[1].remaining_fraction, Some(0.0));
+    usage::publish_poll_result(&td.daemon, 1, &committed, Ok(parsed_zero)).unwrap();
+    assert!(td.daemon.reservations.lock().unwrap().is_empty());
+
+    fs::remove_dir_all(&paths.home).unwrap();
+}
+
+#[test]
+fn production_handover_preserves_reservations_and_resumed_conn_controls() {
+    let paths = temp_paths("prod-handover");
     mark_logged_in(&paths, 1);
     plan::set(&paths, 1, "20x").unwrap();
     write_usage(&paths, &fresh_record(1, full_groups(0.5, 0.32, 0.5, 0.5)));
@@ -561,8 +720,9 @@ fn handover_retains_reservations_for_subsequent_allocations() {
         ReservationBookSnap::default(),
         Duration::from_secs(2),
     );
-    // Reserve 2 of 3 slots on Daemon 1.
-    let mut conns = Vec::new();
+
+    // 2 committed connections + 1 bound-uncommitted connection (= 3 slots on 32% 5h).
+    let mut committed_conns = Vec::new();
     for _ in 0..2 {
         let AcquireOutcome::Acquired(mut s) = launcher::acquire(
             &paths,
@@ -571,7 +731,7 @@ fn handover_retains_reservations_for_subsequent_allocations() {
         )
         .unwrap()
         else {
-            panic!("expected acquire to succeed");
+            panic!("expected committed acquire");
         };
         proto::send(
             &mut s.conn.0,
@@ -580,36 +740,53 @@ fn handover_retains_reservations_for_subsequent_allocations() {
             },
         )
         .unwrap();
-        conns.push(s);
+        committed_conns.push(s);
     }
+    let AcquireOutcome::Acquired(mut pending_conn) = launcher::acquire(
+        &paths,
+        &resolved("gemini-4-neon-high", ModelGroup::Gemini),
+        &paths.home,
+    )
+    .unwrap()
+    else {
+        panic!("expected pending acquire");
+    };
     assert!(wait_until(Duration::from_secs(2), || {
-        td1.daemon
-            .reservations
-            .lock()
-            .unwrap()
-            .snapshot()
-            .reservations
-            .iter()
-            .all(|r| r.committed)
+        td1.daemon.reservations.lock().unwrap().committed_ids(1).len() == 2
     }));
 
-    // Simulate handover snapshot transfer into Daemon 2 on a fresh socket path.
-    let snap_bytes = serde_json::to_vec(&td1.daemon.reservations.lock().unwrap().snapshot()).unwrap();
-    let restored_snap: ReservationBookSnap = serde_json::from_slice(&snap_bytes).unwrap();
+    // Also insert an unbound uncommitted reservation (simulating pre-setup_lock race);
+    // production handover snapshot must exclude it.
+    td1.daemon
+        .reservations
+        .lock()
+        .unwrap()
+        .reserve(1, ModelGroup::Gemini, 10.0, 999);
+
+    // Snapshot Daemon 1 via production `handover::snapshot_for_test` (build_snapshot_locked + memfd)
+    // and resume Daemon 2 via production `handover::resume_inner`. Stop Daemon 1's reader
+    // threads first (simulating exec replacing Daemon 1) so only Daemon 2 reads the sockets.
     let mut paths2 = paths.clone();
     paths2.runtime = paths.root.join("run2");
     fs::create_dir_all(&paths2.runtime).unwrap();
-    let _td2 = TestDaemon::start(paths2.clone(), None, restored_snap, Duration::from_secs(2));
-
-    // Daemon 2 allows exactly 1 more allocation (3rd total), then rejects the 4th.
-    let third = launcher::acquire(
-        &paths2,
-        &resolved("gemini-4-neon-high", ModelGroup::Gemini),
-        &paths2.home,
+    let listener2 = UnixListener::bind(paths2.socket()).unwrap();
+    let lock2 = File::create(paths2.lock()).unwrap();
+    let memfd = handover::snapshot_for_test(
+        &td1.daemon,
+        listener2.into_raw_fd(),
+        lock2.into_raw_fd(),
     )
     .unwrap();
-    assert!(matches!(third, AcquireOutcome::Acquired(_)));
+    td1.daemon
+        .test_handover_stopped
+        .store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(60));
+    let (daemon2, resumed_listener) =
+        handover::resume_inner(paths2.clone(), memfd.into_raw_fd(), true).unwrap();
+    TestDaemon::spawn_loops(Arc::clone(&daemon2), resumed_listener);
 
+    // Daemon 2 has exactly 3 reservations (orphan excluded), so a 4th acquire fails.
+    assert_eq!(daemon2.reservations.lock().unwrap().len(), 3);
     let fourth = launcher::acquire(
         &paths2,
         &resolved("gemini-4-neon-high", ModelGroup::Gemini),
@@ -618,13 +795,34 @@ fn handover_retains_reservations_for_subsequent_allocations() {
     .unwrap();
     assert!(matches!(fourth, AcquireOutcome::Failed(_)));
 
-    // Dropping the uncommitted `third` connection releases its reservation on Daemon 2.
-    drop(third);
+    // Sending ReleaseReservation on the resumed uncommitted connection releases it on Daemon 2!
+    proto::send(
+        &mut pending_conn.conn.0,
+        &Request::ReleaseReservation {
+            reservation_id: pending_conn.reservation_id,
+        },
+    )
+    .unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
-        _td2.daemon.reservations.lock().unwrap().len() == 2
+        daemon2.reservations.lock().unwrap().len() == 2
     }));
 
-    drop(conns);
+    // Now Daemon 2 accepts a new 3rd acquire!
+    let replacement = launcher::acquire(
+        &paths2,
+        &resolved("gemini-4-neon-high", ModelGroup::Gemini),
+        &paths2.home,
+    )
+    .unwrap();
+    assert!(matches!(replacement, AcquireOutcome::Acquired(_)));
+
+    // Dropping a resumed COMMITTED connection retains its reservation on Daemon 2.
+    drop(committed_conns);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(daemon2.reservations.lock().unwrap().committed_ids(1).len(), 2);
+
+    drop(pending_conn);
+    drop(replacement);
     fs::remove_dir_all(&paths.home).unwrap();
 }
 

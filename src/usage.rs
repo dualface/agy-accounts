@@ -49,7 +49,8 @@ pub struct Bucket {
     pub id: String,
     pub name: String,
     pub window: String,
-    pub remaining_fraction: f64,
+    #[serde(default)]
+    pub remaining_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_time: Option<String>,
 }
@@ -117,7 +118,10 @@ pub fn parse_usage(stdout: &str) -> Result<Vec<Group>> {
                         id: b["id"].as_str().unwrap_or_default().to_string(),
                         name: b["name"].as_str().unwrap_or_default().to_string(),
                         window: b["window"].as_str().unwrap_or_default().to_string(),
-                        remaining_fraction: b["remaining_fraction"].as_f64().unwrap_or(0.0),
+                        remaining_fraction: b
+                            .get("remaining_fraction")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite()),
                         reset_time: b["reset_time"]
                             .as_str()
                             .filter(|s| !s.is_empty())
@@ -253,12 +257,12 @@ fn record(paths: &Paths, account: u32, result: Result<Vec<Group>>) -> Result<()>
 }
 
 /// Atomically publish `usage.json` and, on success, clear reservations for
-/// `account` that were registered at or before `boundary_id` and covered by
-/// the returned buckets. On poll or disk failure, reservations are preserved.
+/// `account` that were already committed when the poll started and covered by
+/// valid returned buckets. On poll or disk failure, reservations are preserved.
 pub(crate) fn publish_poll_result(
     d: &Daemon,
     account: u32,
-    boundary_id: u64,
+    committed_at_start: &HashSet<u64>,
     result: Result<Vec<Group>>,
 ) -> Result<()> {
     let now = Timestamp::now().to_string();
@@ -299,7 +303,7 @@ pub(crate) fn publish_poll_result(
         let mut book = d.reservations.lock().unwrap();
         crate::shared::write_atomic(&dir.join(LATEST), &latest_bytes)?;
         if let Some(covered_groups) = &covered {
-            book.clear_covered(account, covered_groups, boundary_id);
+            book.clear_covered(account, covered_groups, committed_at_start);
         }
     }
     append_history(&dir, &rec)
@@ -327,17 +331,18 @@ impl RefreshCoordinator {
     }
 
     /// Enqueue missing/stale accounts for urgent refresh (deduplicating against
-    /// pending and in-flight polls) and wait up to `timeout` for them to finish.
+    /// pending and in-flight polls) and wait with a bounded budget scaled to
+    /// the serial poll slots ahead of and including the requested accounts.
     pub fn request_and_wait(
         &self,
         wake: impl Fn(),
         accounts: &[u32],
-        timeout: Duration,
+        per_account_timeout: Duration,
     ) -> bool {
         if accounts.is_empty() {
             return true;
         }
-        let targets: Vec<(u32, u64)> = {
+        let (targets, slots) = {
             let mut st = self.state.lock().unwrap();
             let mut seen = HashSet::new();
             let mut targets = Vec::new();
@@ -351,10 +356,17 @@ impl RefreshCoordinator {
                 }
                 targets.push((acc, target));
             }
-            targets
+            let max_pending_pos = targets
+                .iter()
+                .filter_map(|(acc, _)| st.pending.iter().position(|p| p == acc).map(|i| i + 1))
+                .max()
+                .unwrap_or(0);
+            let in_flight_slot = usize::from(st.in_flight.is_some());
+            let slots = (in_flight_slot + max_pending_pos).clamp(1, 32) as u32;
+            (targets, slots)
         };
         wake();
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + per_account_timeout.saturating_mul(slots);
         let mut guard = self.state.lock().unwrap();
         loop {
             let done = targets
@@ -403,12 +415,12 @@ impl RefreshCoordinator {
 }
 
 fn poll_one(d: &Daemon, account: u32) {
-    let boundary_id = d.reservations.lock().unwrap().snapshot_boundary();
+    let committed_at_start = d.reservations.lock().unwrap().committed_ids(account);
     let result = d.run_usage_poll(account);
     if let Err(e) = &result {
         log!("account {account}: usage poll failed: {e:#}");
     }
-    if let Err(e) = publish_poll_result(d, account, boundary_id, result) {
+    if let Err(e) = publish_poll_result(d, account, &committed_at_start, result) {
         log!("account {account}: cannot record usage: {e:#}");
     }
 }
@@ -646,7 +658,12 @@ pub fn render(
                     if first { plan.clone() } else { String::new() },
                     g.name.clone(),
                     b.window.clone(),
-                    format!("{:.0}%", b.remaining_fraction * 100.0),
+                    match b.remaining_fraction {
+                        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {
+                            format!("{:.0}%", v * 100.0)
+                        }
+                        _ => "-".into(),
+                    },
                     b.reset_time.as_deref().map(until).unwrap_or_default(),
                     if first {
                         updated.clone()
@@ -700,9 +717,9 @@ mod tests {
         let g = parse_usage(SAMPLE).unwrap();
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].buckets[0].window, "weekly");
-        assert!((g[0].buckets[0].remaining_fraction - 0.168).abs() < 1e-9);
+        assert!((g[0].buckets[0].remaining_fraction.unwrap() - 0.168).abs() < 1e-9);
         assert_eq!(g[0].buckets[1].reset_time, None);
-        assert_eq!(g[1].buckets[0].remaining_fraction, 1.0);
+        assert_eq!(g[1].buckets[0].remaining_fraction, Some(1.0));
     }
 
     #[test]

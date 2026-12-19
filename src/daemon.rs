@@ -78,6 +78,8 @@ pub(crate) struct Daemon {
     pub(crate) test_poller: Option<TestPoller>,
     #[cfg(test)]
     pub(crate) test_skip_mount: bool,
+    #[cfg(test)]
+    pub(crate) test_handover_stopped: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn fuse_config(account: u32) -> Config {
@@ -144,6 +146,8 @@ pub fn run(paths: Paths) -> Result<()> {
         test_poller: None,
         #[cfg(test)]
         test_skip_mount: false,
+        #[cfg(test)]
+        test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
     });
     serve(daemon, listener)
 }
@@ -186,17 +190,23 @@ impl Daemon {
         usage::run_usage(self, account)
     }
 
-    fn refresh_if_needed(&self, cfg: &PlanConfig, group: ModelGroup) {
+    fn refresh_if_needed(&self, cfg: &PlanConfig, group: ModelGroup) -> Result<()> {
         let now = Timestamp::now();
         let stale = select::stale_accounts(&self.paths, cfg, group, now);
         if stale.is_empty() {
-            return;
+            return Ok(());
         }
-        self.refresh.request_and_wait(
+        let completed = self.refresh.request_and_wait(
             || self.wake_poller(),
             &stale,
             self.refresh_wait_timeout,
         );
+        if !completed {
+            anyhow::bail!(
+                "usage refresh timed out before all candidate accounts finished refreshing"
+            );
+        }
+        Ok(())
     }
 
     fn prepare_and_mount_locked(&self, account: u32) -> Result<()> {
@@ -221,7 +231,18 @@ impl Daemon {
     }
 
     pub(crate) fn watch_instance_conn(&self, instance_id: u64, mut reader: BufReader<UnixStream>) {
+        #[cfg(test)]
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)));
         loop {
+            #[cfg(test)]
+            if self
+                .test_handover_stopped
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
             match proto::recv::<_, Request>(&mut reader) {
                 Ok(Some(Request::CommitReservation { reservation_id })) => {
                     self.reservations
@@ -239,6 +260,17 @@ impl Daemon {
                     log!("instance {instance_id}: ignoring unexpected request {other:?}");
                 }
                 Ok(None) => break,
+                #[cfg(test)]
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        )
+                    }) =>
+                {
+                    continue;
+                }
                 Err(e) => {
                     log!("instance {instance_id}: connection read error: {e:#}");
                     break;
@@ -328,7 +360,14 @@ impl Daemon {
                         );
                     }
                 };
-                self.refresh_if_needed(&cfg, group);
+                if let Err(e) = self.refresh_if_needed(&cfg, group) {
+                    return proto::send(
+                        &mut writer,
+                        &Response::Error {
+                            message: format!("{e:#}"),
+                        },
+                    );
+                }
                 let resolved = ResolvedModel {
                     model,
                     source: model_source,
@@ -369,7 +408,14 @@ impl Daemon {
                         );
                     }
                 };
-                self.refresh_if_needed(&cfg, group);
+                if let Err(e) = self.refresh_if_needed(&cfg, group) {
+                    return proto::send(
+                        &mut writer,
+                        &Response::Error {
+                            message: format!("{e:#}"),
+                        },
+                    );
+                }
                 let resolved = ResolvedModel {
                     model,
                     source: model_source,
