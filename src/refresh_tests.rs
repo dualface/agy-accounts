@@ -29,16 +29,19 @@ fn explicit_refresh_ignores_fresh_cache_and_reports_each_account() {
             .contains("not logged in")
     );
     let one = refresh_usage(&paths, Some(2)).unwrap();
-    assert_eq!(one, [2]);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].0, 2);
     assert_eq!(print_usage(&paths, &one, true, true, true).unwrap(), 0);
     assert_eq!(
         usage::load(&paths, 2).unwrap().groups[0].buckets[0].remaining_fraction,
         Some(0.1)
     );
     let all = refresh_usage(&paths, None).unwrap();
-    assert_eq!(all, [1, 2]);
-    assert_eq!(print_usage(&paths, &all, true, true, false).unwrap(), 1);
+    assert_eq!(all.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 2]);
+    // A newer successful write must not change this caller's failed result.
     let failed = usage::load(&paths, 1).unwrap();
+    write_usage(&paths, &fresh_record(1, full_groups(1.0, 1.0, 1.0, 1.0)));
+    assert_eq!(print_usage(&paths, &all, true, true, false).unwrap(), 1);
     assert!(!failed.ok);
     assert_eq!(failed.error.as_deref(), Some("test poll failed"));
     assert_eq!(*polls.lock().unwrap(), [2, 1, 2]);
@@ -79,11 +82,42 @@ fn refresh_does_not_report_cached_success_when_publication_fails() {
         .request_and_wait(
             || {
                 assert_eq!(refresh.pop_pending(), Some(3));
-                refresh.finish(3, false);
+                refresh.finish(3, Err(anyhow::anyhow!("write failed")));
             },
             &[3],
             Duration::from_secs(1),
         )
         .unwrap_err();
     assert!(err.to_string().contains("cannot record refreshed usage"));
+}
+
+#[test]
+fn in_flight_login_change_discards_quota_and_keeps_reservations() {
+    let paths = temp_paths("switch");
+    mark_logged_in(&paths, 1);
+    write_usage(&paths, &fresh_record(1, full_groups(0.6, 1.0, 0.7, 1.0)));
+    let mut book = ReservationBook::default();
+    let id = book.reserve(1, ModelGroup::Gemini, 10.0, 100);
+    book.bind_instance(id, 1);
+    book.commit_for_instance(1, id);
+    let store = paths.account(1).store;
+    let td = TestDaemon::start(
+        paths.clone(),
+        Some(Arc::new(move |_| {
+            // Simulate login replacing the file after the poll read the old login.
+            fs::write(store.join("new"), []).unwrap();
+            fs::rename(store.join("new"), store.join(usage::UNIFIED_TOKEN_FILE)).unwrap();
+            Ok(full_groups(1.0, 1.0, 1.0, 1.0))
+        })),
+        book.snapshot_for_handover(),
+        Duration::from_secs(2),
+    );
+    let result = refresh_usage(&paths, Some(1)).unwrap();
+    assert_eq!(print_usage(&paths, &result, true, true, true).unwrap(), 1);
+    let record = usage::load(&paths, 1).unwrap();
+    assert!(!record.ok);
+    assert!(record.error.unwrap().contains("login changed"));
+    assert!(record.groups.is_empty());
+    assert_eq!(td.daemon.reservations.lock().unwrap().len(), 1);
+    fs::remove_dir_all(paths.home).unwrap();
 }

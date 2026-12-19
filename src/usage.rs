@@ -254,23 +254,50 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     }
 }
 
+// Only file metadata is used. The contents of the login files stay with agy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct LoginFile {
+    inode: u64,
+    modified: std::time::SystemTime,
+}
+
+type LoginVersion = [Option<LoginFile>; OAUTH_TOKEN_FILES.len()];
+
+fn login_version(store: &Path) -> Result<LoginVersion> {
+    use std::os::unix::fs::MetadataExt;
+    let mut version = [None, None];
+    for (slot, name) in version.iter_mut().zip(OAUTH_TOKEN_FILES) {
+        match fs::metadata(store.join(name)) {
+            Ok(m) => *slot = Some(LoginFile { inode: m.ino(), modified: m.modified()? }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(version)
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedRecord {
+    #[serde(flatten)]
+    record: Record,
+    #[serde(default)]
+    login_version: Option<LoginVersion>,
+}
+
 pub fn load(paths: &Paths, account: u32) -> Option<Record> {
     #[cfg(target_os = "macos")]
     check_poll_paths(paths, account).ok()?;
     let ap = paths.account(account);
     let file = fs::File::open(ap.dir.join(LATEST)).ok()?;
-    // An account number can be reused after login. Never carry quota or an
-    // error from before the most recent login file update into the new view.
-    let cached = file.metadata().ok()?.modified().ok()?;
-    if OAUTH_TOKEN_FILES.iter().any(|name| {
-        fs::metadata(ap.store.join(name))
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| modified > cached)
-    }) {
-        return None;
-    }
-    let rec: Record = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
-    (rec.account == account).then_some(rec)
+    let modified = file.metadata().ok()?.modified().ok()?;
+    let cached: CachedRecord = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    let current = login_version(&ap.store).ok()?;
+    let valid = match cached.login_version {
+        Some(version) => current == version,
+        // Pre-0.3 caches have no login metadata.
+        None => current.iter().flatten().all(|f| f.modified <= modified),
+    };
+    (valid && cached.record.account == account).then_some(cached.record)
 }
 
 /// Normalize a cached record for public `usage --json` output so missing/null
@@ -335,18 +362,40 @@ fn record(paths: &Paths, account: u32, result: Result<Vec<Group>>) -> Result<()>
     append_history(&dir, &rec)
 }
 
-/// Atomically publish `usage.json` and, on success, clear reservations for
-/// `account` that were already committed when the poll started and covered by
-/// valid returned buckets. On poll or disk failure, reservations are preserved.
+#[cfg(test)]
 pub(crate) fn publish_poll_result(
     d: &Daemon,
     account: u32,
     committed_at_start: &HashSet<u64>,
     result: Result<Vec<Group>>,
-) -> Result<()> {
+) -> Result<Record> {
+    let login = login_version(&d.paths.account(account).store)?;
+    publish_for_login(d, account, committed_at_start, result, login)
+}
+
+/// Atomically publish `usage.json` and, on success, clear reservations for
+/// `account` that were already committed when the poll started and covered by
+/// valid returned buckets. On poll or disk failure, reservations are preserved.
+fn publish_for_login(
+    d: &Daemon,
+    account: u32,
+    committed_at_start: &HashSet<u64>,
+    result: Result<Vec<Group>>,
+    initial_login: LoginVersion,
+) -> Result<Record> {
     let now = Timestamp::now().to_string();
     #[cfg(target_os = "macos")]
     check_poll_paths(&d.paths, account)?;
+    let store = d.paths.account(account).store;
+    let login = login_version(&store)?;
+    let changed = initial_login != login;
+    // Record a failure without retaining the old account's data. Otherwise
+    // repeated login changes could trigger continuous background retries.
+    let result = if changed {
+        Err(anyhow!("login changed during poll; retry refresh"))
+    } else {
+        result
+    };
     let (rec, covered) = match result {
         Ok(groups) => {
             let covered = ModelGroup::covered_groups(&groups);
@@ -363,7 +412,7 @@ pub(crate) fn publish_poll_result(
             )
         }
         Err(e) => {
-            let prev = load(&d.paths, account);
+            let prev = if changed { None } else { load(&d.paths, account) };
             (
                 Record {
                     account,
@@ -380,15 +429,25 @@ pub(crate) fn publish_poll_result(
     let dir = d.paths.account(account).dir;
     #[cfg(target_os = "linux")]
     fs::create_dir_all(&dir)?;
-    let latest_bytes = serde_json::to_vec_pretty(&rec)?;
+    let check_login = || -> Result<()> {
+        anyhow::ensure!(login_version(&store)? == login, "login changed during poll; retry refresh");
+        Ok(())
+    };
+    let latest_bytes = serde_json::to_vec_pretty(&CachedRecord {
+        record: rec.clone(),
+        login_version: Some(login.clone()),
+    })?;
     {
         let mut book = d.reservations.lock().unwrap();
+        check_login()?;
         crate::shared::write_atomic(&dir.join(LATEST), &latest_bytes)?;
+        check_login()?;
         if let Some(covered_groups) = &covered {
             book.clear_covered(account, covered_groups, committed_at_start);
         }
     }
-    append_history(&dir, &rec)
+    append_history(&dir, &rec)?;
+    Ok(rec)
 }
 
 fn poll_one(d: &Daemon, account: u32) {
@@ -396,16 +455,18 @@ fn poll_one(d: &Daemon, account: u32) {
     // the result (including reservation coverage) before handing over.
     #[cfg(target_os = "macos")]
     let _poll = d.spawn_lock.read().unwrap();
-    let committed_at_start = d.reservations.lock().unwrap().committed_ids(account);
-    let result = d.run_usage_poll(account);
-    if let Err(e) = &result {
-        log!("account {account}: usage poll failed: {e:#}");
-    }
-    let recorded = publish_poll_result(d, account, &committed_at_start, result);
-    d.refresh.finish(account, recorded.is_ok());
-    if let Err(e) = recorded {
+    let recorded = login_version(&d.paths.account(account).store).and_then(|login| {
+        let committed = d.reservations.lock().unwrap().committed_ids(account);
+        let result = d.run_usage_poll(account);
+        if let Err(e) = &result {
+            log!("account {account}: usage poll failed: {e:#}");
+        }
+        publish_for_login(d, account, &committed, result, login)
+    });
+    if let Err(e) = &recorded {
         log!("account {account}: cannot record usage: {e:#}");
     }
+    d.refresh.finish(account, recorded);
 }
 
 fn trim_history(path: &Path) -> Result<()> {

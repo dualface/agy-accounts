@@ -218,10 +218,10 @@ impl Daemon {
     fn refresh_if_needed(&self, cfg: &PlanConfig, group: ModelGroup) -> Result<()> {
         let now = Timestamp::now();
         let stale = select::stale_accounts(&self.paths, cfg, group, now);
-        self.wait_for_usage(&stale)
+        self.wait_for_usage(&stale).map(|_| ())
     }
 
-    fn wait_for_usage(&self, accounts: &[u32]) -> Result<()> {
+    fn wait_for_usage(&self, accounts: &[u32]) -> Result<Vec<usage::Record>> {
         self.refresh.request_and_wait(
             || self.wake_poller(),
             accounts,
@@ -236,8 +236,8 @@ impl Daemon {
             accounts.retain(|a| *a == n);
         }
         anyhow::ensure!(!accounts.is_empty(), "no logged-in accounts");
-        self.wait_for_usage(&accounts)?;
-        Ok(Response::Refreshed { accounts })
+        let records = self.wait_for_usage(&accounts)?;
+        Ok(Response::Refreshed { records })
     }
 
     #[cfg(target_os = "macos")]

@@ -57,7 +57,7 @@ pub enum Response {
     },
     AcquireFailed(Box<SelectionReport>),
     Refreshed {
-        accounts: Vec<u32>,
+        records: Vec<crate::usage::Record>,
     },
     Status(StatusReport),
     Stopping,

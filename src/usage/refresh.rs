@@ -4,11 +4,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
+use super::Record;
+
+type PollResult = Arc<OnceLock<Result<Record, String>>>;
+
 #[derive(Default)]
 struct RefreshState {
     // Each waiter holds the result of the exact poll it joined, even if
     // another round finishes before the waiter wakes up.
-    outstanding: HashMap<u32, Arc<OnceLock<bool>>>,
+    outstanding: HashMap<u32, PollResult>,
     pending: Vec<u32>,
     in_flight: Option<u32>,
 }
@@ -35,9 +39,9 @@ impl RefreshCoordinator {
         wake: impl Fn(),
         accounts: &[u32],
         per_account_timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Vec<Record>> {
         if accounts.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (targets, slots) = {
             let mut st = self.state.lock().unwrap();
@@ -68,10 +72,14 @@ impl RefreshCoordinator {
         loop {
             let done = targets.iter().all(|(_, target)| target.get().is_some());
             if done {
-                if let Some((account, _)) = targets.iter().find(|(_, t)| t.get() == Some(&false)) {
-                    bail!("cannot record refreshed usage for agy-{account}");
-                }
-                return Ok(());
+                return targets
+                    .iter()
+                    .map(|(account, target)| {
+                        target.get().expect("completed poll").clone().map_err(|e| {
+                            anyhow::anyhow!("cannot record refreshed usage for agy-{account}: {e}")
+                        })
+                    })
+                    .collect();
             }
             let now = Instant::now();
             if now >= deadline {
@@ -98,13 +106,15 @@ impl RefreshCoordinator {
         st.in_flight = Some(account);
     }
 
-    pub fn finish(&self, account: u32, recorded: bool) {
+    pub fn finish(&self, account: u32, recorded: Result<Record>) {
         let mut st = self.state.lock().unwrap();
         if st.in_flight == Some(account) {
             st.in_flight = None;
         }
         if let Some(result) = st.outstanding.remove(&account) {
-            result.set(recorded).expect("poll completed twice");
+            result
+                .set(recorded.map_err(|e| format!("{e:#}")))
+                .expect("poll completed twice");
         }
         self.cv.notify_all();
     }

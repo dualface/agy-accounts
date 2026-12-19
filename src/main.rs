@@ -408,7 +408,7 @@ fn real_main() -> Result<i32> {
         Cmd::Select { model, json } => select_cmd(&paths, model, json),
         Cmd::Usage { json } => show_usage(&paths, json),
         Cmd::Refresh { account, json } => match refresh_usage(&paths, account) {
-            Ok(accounts) => print_usage(&paths, &accounts, true, true, json),
+            Ok(records) => print_usage(&paths, &records, true, true, json),
             Err(e) if json => {
                 println!(
                     "{}",
@@ -573,20 +573,22 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
 fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
     let daemon_started =
         launcher::connect(paths).is_some() || launcher::connect_or_spawn(paths).is_ok();
-    print_usage(
-        paths,
-        &usage::accounts(paths),
-        daemon_started,
-        false,
-        as_json,
-    )
+    let records: Vec<_> = usage::accounts(paths)
+        .into_iter()
+        .map(|a| (a, usage::load(paths, a)))
+        .collect();
+    print_usage(paths, &records, daemon_started, false, as_json)
 }
 
-fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<u32>> {
+type UsageRow = (u32, Option<usage::Record>);
+
+fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<UsageRow>> {
     let mut stream = launcher::connect_or_spawn(paths)?;
     proto::send(&mut stream, &Request::Refresh { account })?;
     match proto::recv(&mut BufReader::new(stream))? {
-        Some(Response::Refreshed { accounts }) => Ok(accounts),
+        Some(Response::Refreshed { records }) => {
+            Ok(records.into_iter().map(|r| (r.account, Some(r))).collect())
+        }
         Some(Response::Error { message }) => bail!("{message}"),
         Some(other) => bail!("unexpected daemon reply: {other:?}"),
         None => bail!("daemon closed the connection; if outdated, run agy-accounts restart"),
@@ -595,15 +597,11 @@ fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<u32>> {
 
 fn print_usage(
     paths: &Paths,
-    accounts: &[u32],
+    records: &[UsageRow],
     daemon_started: bool,
     refreshed: bool,
     as_json: bool,
 ) -> Result<i32> {
-    let records: Vec<(u32, Option<usage::Record>)> = accounts
-        .iter()
-        .map(|a| (*a, usage::load(paths, *a)))
-        .collect();
     let failed = refreshed
         && records
             .iter()
@@ -633,7 +631,7 @@ fn print_usage(
         println!("no logged-in accounts; run agy-<N> and sign in first");
         return Ok(0);
     }
-    print!("{}", usage::render(&records, &aliases, &plans));
+    print!("{}", usage::render(records, &aliases, &plans));
     if records.iter().any(|(_, r)| r.is_none()) {
         println!("missing or outdated usage; run agy-accounts refresh to update");
     } else if !refreshed
