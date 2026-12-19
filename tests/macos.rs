@@ -323,6 +323,21 @@ fn explicit_start_restart_and_refresh() {
 }
 
 #[test]
+fn restart_requires_force_with_an_active_instance() {
+    let f = Fixture::new("busy");
+    let mut child = f.entry("agy-1").arg("edit").spawn().unwrap();
+    wait_for(|| f.0.join("ready-1").exists());
+    let before = f.status()["daemon_pid"].as_u64().unwrap();
+    let denied = f.cmd(BIN).arg("restart").output().unwrap();
+    assert!(!denied.status.success());
+    assert_eq!(f.status()["daemon_pid"], before);
+    f.ok(&["restart", "--force"]);
+    assert_ne!(f.status()["daemon_pid"].as_u64().unwrap(), before);
+    fs::write(f.0.join("go"), "").unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
 fn agyc_starts_daemon_polls_profile_and_preserves_stdout() {
     let f = Fixture::new("auto");
     fs::create_dir_all(f.store(2)).unwrap();
