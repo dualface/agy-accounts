@@ -166,6 +166,30 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn link_json_displays_non_utf8_paths_without_changing_the_destination() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = std::env::temp_dir().join(format!("agy-link-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let dir = home.join(std::ffi::OsStr::from_bytes(b"bin-\xff"));
+    let out = Command::new(env!("CARGO_BIN_EXE_agy-accounts"))
+        .env("HOME", &home)
+        .args(["link", "--json", "--count", "1", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for (i, name) in ["agy-1", "agyc"].iter().enumerate() {
+        let path = dir.join(name);
+        assert!(path.is_symlink());
+        assert_eq!(report["links"][i], path.display().to_string());
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn helper_subcommands_dispatch_without_home_env() {
     let bin = env!("CARGO_BIN_EXE_agy-accounts");
     let out = Command::new(bin)

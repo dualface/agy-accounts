@@ -263,7 +263,8 @@ enum Cmd {
     /// Create agy-1..agy-N and agyc symlinks to this executable.
     #[command(
         long_about = "Create symlinks agy-1 .. agy-COUNT and agyc pointing at this\n\
-            executable, replacing existing files of the same name.",
+            executable. Reuse links to this executable and refuse to replace\n\
+            other files or links.",
         after_help = LINK_EXAMPLES
     )]
     Link {
@@ -498,7 +499,10 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "target": exe, "links": links }))?
+            serde_json::to_string_pretty(&json!({
+                "target": exe.to_string_lossy(),
+                "links": links.iter().map(|link| link.to_string_lossy()).collect::<Vec<_>>(),
+            }))?
         );
     } else {
         for l in &links {
