@@ -129,24 +129,40 @@ fn batch_rechecks_earlier_logins_after_the_last_poll() {
         mark_logged_in(&paths, n);
         write_usage(&paths, &fresh_record(n, full_groups(0.6, 1.0, 0.7, 1.0)));
     }
-    let first = paths.account(1).store;
-    let _td = TestDaemon::start(
+    let (entered, waiting) = std::sync::mpsc::sync_channel(0);
+    let (resume, paused) = std::sync::mpsc::sync_channel(0);
+    let paused = Mutex::new(paused);
+    let td = TestDaemon::start(
         paths.clone(),
         Some(Arc::new(move |n| {
             if n == 2 {
-                fs::write(first.join("replacement"), []).unwrap();
-                fs::rename(
-                    first.join("replacement"),
-                    first.join(usage::UNIFIED_TOKEN_FILE),
-                )
-                .unwrap();
+                entered.send(()).unwrap();
+                paused
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
             }
             Ok(full_groups(1.0, 1.0, 1.0, 1.0))
         })),
         ReservationBookSnap::default(),
-        Duration::from_secs(2),
+        Duration::from_secs(5),
     );
-    let rows = refresh_usage(&paths, None).unwrap();
+    let client = paths.clone();
+    let batch = thread::spawn(move || refresh_usage(&client, None));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Hold the next background scan at clear_poll_wake until teardown. The
+    // changed login would otherwise trigger a new poll while files are removed.
+    let _guard = td.daemon.poll_wake.0.lock().unwrap();
+    let first = paths.account(1).store;
+    fs::write(first.join("replacement"), []).unwrap();
+    fs::rename(
+        first.join("replacement"),
+        first.join(usage::UNIFIED_TOKEN_FILE),
+    )
+    .unwrap();
+    resume.send(()).unwrap();
+    let rows = batch.join().unwrap().unwrap();
     let stale = rows[0].1.as_ref().unwrap();
     assert!(!stale.ok);
     assert!(stale.groups.is_empty() && stale.last_success_at.is_none());
