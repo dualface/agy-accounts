@@ -178,7 +178,7 @@ fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Result<Command> {
     #[cfg(target_os = "linux")]
     let exe = std::path::PathBuf::from(SELF_EXE);
     #[cfg(target_os = "macos")]
-    let exe = std::env::current_exe()?;
+    let exe = crate::upgrade::stable_exe_path(&std::env::current_exe()?);
     let mut child = Command::new(exe);
     child
         .env_remove("SSH_CLIENT")
@@ -206,6 +206,7 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let _ = fs::remove_file(&poll_log);
     let mut child = poll_command(account, &poll_log, &paths.home)?;
     let mut child = {
+        #[cfg(target_os = "linux")]
         let _spawn = d.spawn_lock.read().unwrap();
         child.spawn().context("start usage poll")?
     };
@@ -477,6 +478,10 @@ impl RefreshCoordinator {
 }
 
 fn poll_one(d: &Daemon, account: u32) {
+    // Darwin cannot reattach a child poll after exec. Finish publishing
+    // the result (including reservation coverage) before handing over.
+    #[cfg(target_os = "macos")]
+    let _poll = d.spawn_lock.read().unwrap();
     let committed_at_start = d.reservations.lock().unwrap().committed_ids(account);
     let result = d.run_usage_poll(account);
     if let Err(e) = &result {

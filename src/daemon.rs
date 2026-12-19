@@ -4,15 +4,15 @@
 //! instance is gone. A mount is dropped once its account has had no
 //! instances for `UNMOUNT_GRACE`. While any account is logged in the daemon
 //! stays up to poll quota usage; otherwise it exits after `EXIT_IDLE` with
-//! nothing mounted. On Linux, when its executable is replaced on disk, the daemon
-//! hands over to the new binary without unmounting (see `handover`).
+//! nothing mounted. When its executable is replaced on disk, the daemon
+//! hands over to compatible versions without disconnecting sessions (see `handover`).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::BufReader;
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::fs::OpenOptionsExt;
@@ -32,7 +32,6 @@ use jiff::Timestamp;
 
 #[cfg(target_os = "linux")]
 use crate::fs::{AgyFs, State};
-#[cfg(target_os = "linux")]
 use crate::handover;
 use crate::log;
 use crate::paths::Paths;
@@ -77,9 +76,7 @@ pub(crate) struct Daemon {
     pub(crate) mounts: Mutex<HashMap<u32, Mount>>,
     pub(crate) setup_lock: Mutex<()>,
     pub(crate) conns: Mutex<HashMap<u64, RawFd>>,
-    #[cfg(target_os = "linux")]
     pub(crate) listener_fd: RawFd,
-    #[cfg(target_os = "linux")]
     pub(crate) lock_fd: OwnedFd,
     pub(crate) handovers: u32,
     pub(crate) wake: (Mutex<bool>, Condvar),
@@ -159,9 +156,7 @@ pub fn run(paths: Paths) -> Result<()> {
         mounts: Mutex::new(HashMap::new()),
         setup_lock: Mutex::new(()),
         conns: Mutex::new(HashMap::new()),
-        #[cfg(target_os = "linux")]
         listener_fd: listener.as_raw_fd(),
-        #[cfg(target_os = "linux")]
         lock_fd: OwnedFd::from(lock),
         handovers: 0,
         wake: (Mutex::new(false), Condvar::new()),
@@ -182,7 +177,6 @@ pub fn run(paths: Paths) -> Result<()> {
     serve(daemon, listener)
 }
 
-#[cfg(target_os = "linux")]
 pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
     let (daemon, listener) = handover::resume(paths, state_fd)?;
     serve(daemon, listener)
@@ -191,9 +185,7 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
 fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
     let reaper = Arc::clone(&daemon);
     thread::spawn(move || reaper.reap_loop());
-    #[cfg(target_os = "linux")]
     let watcher = Arc::clone(&daemon);
-    #[cfg(target_os = "linux")]
     thread::spawn(move || handover::watch_exe(watcher));
     let poller = Arc::clone(&daemon);
     thread::spawn(move || usage::poll_loop(poller));
@@ -604,6 +596,9 @@ impl Daemon {
     }
 
     pub(crate) fn instance_gone(&self, id: u64) {
+        // Snapshot the registry and its connection descriptors as one unit.
+        #[cfg(target_os = "macos")]
+        let _setup = self.setup_lock.lock().unwrap();
         self.conns.lock().unwrap().remove(&id);
         self.shared.unregister(id);
         let released = self

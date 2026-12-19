@@ -16,7 +16,6 @@ pub use crate::model::{
     resolve_model_override,
 };
 pub use crate::reservation::ReservationBook;
-#[cfg(target_os = "linux")]
 pub use crate::reservation::ReservationBookSnap;
 
 /// Usage snapshot cache validity window (20 minutes).

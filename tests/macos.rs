@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
@@ -32,15 +32,23 @@ cd "$profile/antigravity-cli"
 case "$1" in
     --log-file)
         test "$3" = usage
+        if [ -e "$HOME/hold-poll" ]; then
+            touch "$HOME/polling"
+            while [ ! -e "$HOME/go" ]; do sleep 0.05; done
+        fi
         echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5},{"id":"gemini-5h","window":"5h","remaining_fraction":0.9}]}]}}}'
         ;;
     edit)
-        touch "conversations/$AGY_ACCOUNT"
+        echo "from $AGY_ACCOUNT" > "conversations/$AGY_ACCOUNT"
         touch "$HOME/ready-$AGY_ACCOUNT"
         while [ ! -e "$HOME/go" ]; do sleep 0.05; done
         echo "{\"theme\":\"dark\",\"account$AGY_ACCOUNT\":true}" > settings.tmp
         mv settings.tmp settings.json
         echo "$AGY_ACCOUNT" >> history.jsonl
+        ;;
+    -c)
+        test "$3" = -p
+        printf '%s:%s:%s\n' "$AGY_ACCOUNT" "$(cat "conversations/$2")" "$4"
         ;;
     -p)
         printf '%s:%s\n' "$AGY_ACCOUNT" "$2"
@@ -67,7 +75,7 @@ impl Fixture {
         fixture
     }
 
-    fn cmd(&self, bin: &str) -> Command {
+    fn cmd(&self, bin: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(bin);
         command
             .env_clear()
@@ -367,4 +375,220 @@ fn restart_recovers_pending_edits_and_preserves_malformed_files() {
     assert_eq!(fs::read(&profile).unwrap(), b"{");
     assert_eq!(fs::read(&base).unwrap(), before);
     assert_eq!(fs::read(shared.join("history.jsonl")).unwrap(), b"pending\n");
+}
+
+impl Fixture {
+    fn status(&self) -> Value {
+        serde_json::from_slice(&self.ok(&["status", "--json"]).stdout).unwrap()
+    }
+
+    fn wait_handover(&self, count: u32) -> Value {
+        let log = self.0.join(".agy-accounts/daemon.log");
+        wait_for(|| {
+            fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains(&format!("resumed after handover #{count} "))
+        });
+        self.status()
+    }
+
+    fn reserve_pct(&self) -> f64 {
+        let out = self.ok(&["select", "--model", "gemini-4-neon", "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["selected"]["reserved_5h_pct"].as_f64().unwrap()
+    }
+
+    fn link_keg(&self, version: &str) -> PathBuf {
+        let keg = self.0.join("Cellar/agy-accounts").join(version);
+        fs::create_dir_all(keg.join("bin")).unwrap();
+        fs::copy(BIN, keg.join("bin/agy-accounts")).unwrap();
+        let opt = self.0.join("opt");
+        fs::create_dir_all(&opt).unwrap();
+        symlink(&keg, opt.join("new")).unwrap();
+        fs::rename(opt.join("new"), opt.join("agy-accounts")).unwrap();
+        keg
+    }
+}
+
+#[test]
+fn brew_upgrade_keeps_connections_reservations_and_profile_sync() {
+    let f = Fixture::new("upgrade");
+    let old = f.link_keg("v1");
+    let bin = f.0.join("commands");
+    for _ in 0..2 {
+        let out = f
+            .cmd(old.join("bin/agy-accounts"))
+            .args(["link", "--count", "2", "--dir"])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    for name in ["agy-1", "agy-2", "agyc"] {
+        assert_eq!(
+            fs::read_link(bin.join(name)).unwrap(),
+            f.0.join("opt/agy-accounts/bin/agy-accounts")
+        );
+    }
+    fs::create_dir_all(f.store(1)).unwrap();
+    fs::write(f.store(1).join("antigravity-oauth-token-unified"), []).unwrap();
+    f.ok(&["plan", "1", "20x"]);
+    let mut first = f
+        .cmd(bin.join("agyc"))
+        .args(["--model", "gemini-4-neon", "edit"])
+        .spawn()
+        .unwrap();
+    wait_for(|| f.0.join("ready-1").exists());
+    let reserved = f.reserve_pct();
+    assert!(reserved > 0.0);
+    let before = f.status();
+    let instances = &before["accounts"][0]["instances"];
+    assert_eq!(instances.as_array().unwrap().len(), 1);
+    let current = f.link_keg("v2");
+    fs::remove_dir_all(old).unwrap();
+    let after = f.wait_handover(1);
+    assert_eq!(before["daemon_pid"], after["daemon_pid"]);
+    assert_eq!(after["handovers"], 1);
+    assert_eq!(*instances, after["accounts"][0]["instances"]);
+    assert_eq!(f.reserve_pct(), reserved);
+    let lock = fs::File::open(f.0.join(".agy-accounts/run/daemon.lock")).unwrap();
+    assert_eq!(
+        rustix::fs::flock(lock, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+        Err(rustix::io::Errno::AGAIN)
+    );
+    let second = f
+        .cmd(bin.join("agy-2"))
+        .args(["-c", "1", "-p", "keep going"])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(second.stdout, b"2:from 1:keep going\n");
+    assert!(!f.cmd(BIN).arg("stop").output().unwrap().status.success());
+
+    f.link_keg("v3");
+    fs::remove_dir_all(current).unwrap();
+    let again = f.wait_handover(2);
+    assert_eq!(again["daemon_pid"], before["daemon_pid"]);
+    assert_eq!(*instances, again["accounts"][0]["instances"]);
+    fs::write(f.0.join("go"), "").unwrap();
+    assert!(first.wait().unwrap().success());
+    let real = f.0.join(".gemini/antigravity-cli");
+    wait_for(|| {
+        f.status()["accounts"][0]["instances"] == json!([])
+            && fs::read_to_string(real.join("history.jsonl")).unwrap_or_default() == "1\n"
+            && fs::read_to_string(real.join("settings.json"))
+                .unwrap_or_default()
+                .contains("account1")
+    });
+    // A fresh covering poll through the new link releases the reservation.
+    fs::remove_file(f.0.join(".agy-accounts/1/usage.json")).unwrap();
+    assert_eq!(f.reserve_pct(), 0.0);
+}
+
+fn replace(path: &Path, contents: Option<&str>) {
+    let new = path.with_extension("new");
+    if let Some(script) = contents {
+        fs::write(&new, script).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).unwrap();
+    } else {
+        fs::copy(BIN, &new).unwrap();
+    }
+    fs::rename(new, path).unwrap();
+}
+
+#[test]
+fn source_upgrade_ignores_incompatible_version_then_accepts_replacement() {
+    let f = Fixture::new("source");
+    let exe = f.0.join("agy-accounts");
+    replace(&exe, None);
+    let output = f
+        .cmd(&exe)
+        .args(["run", "1", "--", "-p", "start"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let before = f.status();
+    replace(&exe, Some("#!/bin/sh\necho 999\n"));
+    wait_for(|| {
+        fs::read_to_string(f.0.join(".agy-accounts/daemon.log"))
+            .unwrap_or_default()
+            .contains("probe returned Ok(999)")
+    });
+    f.ok(&["run", "2", "--", "-p", "still here"]);
+    let status = f.status();
+    assert_eq!(status["handovers"], 0);
+    assert_eq!(status["daemon_pid"], before["daemon_pid"]);
+    replace(&exe, None);
+    let after = f.wait_handover(1);
+    assert_eq!(after["daemon_pid"], before["daemon_pid"]);
+    assert_eq!(after["handovers"], 1);
+}
+
+#[test]
+fn brew_upgrade_waits_for_poll_and_follows_opt_even_before_handover() {
+    let f = Fixture::new("poll");
+    let old = f.link_keg("v1");
+    fs::create_dir_all(f.store(1)).unwrap();
+    fs::write(f.store(1).join("antigravity-oauth-token-unified"), []).unwrap();
+    fs::write(f.0.join("hold-poll"), []).unwrap();
+    f.ok(&["plan", "1", "20x"]);
+    let out = f
+        .cmd(old.join("bin/agy-accounts"))
+        .arg("usage")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    wait_for(|| f.0.join("polling").exists());
+    let pid = f.status()["daemon_pid"].clone();
+    // A release which can run the CLI but cannot inherit the daemon state.
+    let replacement = f.0.join("Cellar/agy-accounts/v2");
+    fs::create_dir_all(replacement.join("bin")).unwrap();
+    symlink(BIN, f.0.join("cli")).unwrap();
+    replace(
+        &replacement.join("bin/agy-accounts"),
+        Some(
+            r#"#!/bin/sh
+if [ "$1" = daemon ]; then
+    echo 999
+    exit 0
+fi
+touch "$HOME/used-new-cli"
+exec "$HOME/cli" "$@"
+"#,
+        ),
+    );
+    let opt = f.0.join("opt/agy-accounts");
+    fs::remove_file(&opt).unwrap();
+    fs::remove_dir_all(old).unwrap();
+    symlink(&replacement, opt).unwrap();
+    wait_for(|| {
+        fs::read_to_string(f.0.join(".agy-accounts/daemon.log"))
+            .unwrap_or_default()
+            .contains("probe returned Ok(999)")
+    });
+    fs::write(f.0.join("go"), []).unwrap();
+    let usage = f.0.join(".agy-accounts/1/usage.json");
+    wait_for(|| usage.exists());
+    fs::remove_file(&usage).unwrap();
+    assert_eq!(f.reserve_pct(), 0.0);
+    assert!(f.0.join("used-new-cli").is_file());
+    assert_eq!(f.status()["handovers"], 0);
+
+    fs::remove_file(f.0.join("go")).unwrap();
+    fs::remove_file(f.0.join("polling")).unwrap();
+    fs::remove_file(&usage).unwrap();
+    let mut select = f
+        .cmd(BIN)
+        .args(["select", "--model", "gemini-4-neon"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(|| f.0.join("polling").exists());
+    f.link_keg("v3");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(f.status()["handovers"], 0);
+    fs::write(f.0.join("go"), []).unwrap();
+    assert!(select.wait().unwrap().success());
+    assert_eq!(f.wait_handover(1)["daemon_pid"], pid);
+    assert!(usage.is_file());
 }

@@ -81,7 +81,17 @@ agy-2 login --status
 - **检查账号**。这些 agy 接口没有公开兼容性保证。每次启动都会用空目录执行 `login --status`，未明确报告未登录就会停止。检查无法证明系统的 `credential-user-scope` 完全隔离。真实双账号并发扣费、退出登录对桌面端的影响和跨账号续聊尚未验证。首次使用及升级 agy 后请核对两个账号身份和额度，发现异常立即停止使用。启动器设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，可通过原版 `agy update` 更新。
 - **共享范围**。对话、brain 和缓存等目录通过软链接共享。插件、技能、智能体和工作流沿用 agy 的目录布局，新安装使用 `~/.gemini/config`，已有旧目录时兼容 agy 的迁移。原版 agy 迁移后，启动器会更新指向旧目录的账号链接。若新目录已存在且旧目录仍有独立内容，会保留两处数据并报告冲突，请先备份并核对内容。凭据、实例状态、agy Server 目录和未列入共享清单的文件按账号保存。请勿自行传入 `--gemini_dir` 或 `--app_data_dir`。遇到同名目录冲突时启动器会保留原文件并报错。
 - **设置同步**。后台定期和退出时将各账号的 `settings.json`、`keybindings.json`、`history.jsonl` 合并到 `~/.gemini/antigravity-cli`。同一账号的实例共用一份本地副本。该账号没有运行实例时，下次启动会先恢复未同步的修改，再读取共享版本。已运行的其他账号不会实时加载新配置。
-- **更新后台**。macOS 使用普通用户进程，`status --json` 的 `mounted` 为 `false`，`mountpoint` 指向账号目录。升级前等会话结束并运行 `agy-accounts stop`，下次启动会使用新版后台。
+- **查看后台**。macOS 使用普通用户进程，`agy-accounts status --json` 的 `mounted` 为 `false`，`mountpoint` 指向账号目录。
+
+#### 升级 macOS 后台
+
+从不支持热升级的旧版首次升级时，等所有会话结束后运行一次 `agy-accounts stop`。下次启动命令会自动拉起新版后台，无需重新登录。
+
+此后，在原位置替换源码安装的可执行文件，或通过 Homebrew 升级时，后台会自动检查新版能否接管。交接会等正在进行的额度查询和启动确认结束。交接成功后，`agy-accounts status` 显示的 PID 不变，`handovers` 增加。已启动的 agy 继续运行，后台保留连接和额度预留，继续同步设置和历史。
+
+Homebrew 安装时，后台和 `agy-accounts link` 新建的链接通过 `opt/agy-accounts` 查找程序。若旧链接直接指向某个 `Cellar` 版本，请先用 `ls -l` 核对并移走这些链接，再运行 `agy-accounts link` 重建。该命令不会覆盖已有命令。
+
+若安装路径暂时不可用，后台会继续等待。若新版交接协议不兼容或版本检查失败，旧后台会继续运行。可查看 `~/.agy-accounts/daemon.log` 排查原因。确认新版可用后，等会话结束，运行 `agy-accounts stop` 再启动。
 
 ### Linux
 

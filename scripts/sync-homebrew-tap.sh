@@ -68,9 +68,7 @@ if ! [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; t
 fi
 bare_version="${version#v}"
 
-for tool in awk; do
-	command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
-done
+command -v awk >/dev/null 2>&1 || die "missing required tool: awk"
 
 need_gh=0
 if [ -z "$checksums_file" ] || [ "$dry_run" -eq 0 ]; then
@@ -198,7 +196,9 @@ class AgyAccounts < Formula
       return <<~EOS
         Install Antigravity CLI (agy) separately. Sign in once per account with
         agy-1 login and agy-2 login. macOS profile support is experimental.
-        After upgrading, stop the daemon when sessions finish with agy-accounts stop.
+        Compatible upgrades keep sessions running. Check agy-accounts status.
+        For older or incompatible daemons, wait for sessions to finish and run
+        agy-accounts stop once. The next launch starts the new daemon.
       EOS
     end
 

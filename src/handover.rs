@@ -13,14 +13,13 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use fuser::{InitFlags, Session, SessionACL, Version};
@@ -36,12 +35,12 @@ use crate::log;
 use crate::paths::Paths;
 use crate::select::{ReservationBook, ReservationBookSnap};
 use crate::shared::{Owner, RegistrySnap, Shared, shared_kind};
+use crate::upgrade::{Ident, homebrew_opt, ident, probe_version};
 use crate::usage;
 
 pub const STATE_VERSION: u32 = 1;
 const SETTLE: Duration = Duration::from_secs(1);
 const STABLE_FOR: Duration = Duration::from_millis(300);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const FUSE_NOTIFY_RESEND: i32 = 7;
 
 #[derive(Serialize, Deserialize)]
@@ -100,13 +99,6 @@ enum HandleSnap {
     },
 }
 
-type Ident = (u64, u64, u64, i64, i64);
-
-fn ident(path: &Path) -> Option<Ident> {
-    let m = fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
-}
-
 /// Path of the running executable, without the " (deleted)" marker the
 /// kernel appends once the file has been replaced.
 fn current_exe_path() -> PathBuf {
@@ -117,16 +109,6 @@ fn current_exe_path() -> PathBuf {
     ))
 }
 
-/// Path that keeps naming the installed binary across upgrades.
-///
-/// Homebrew installs each version under `<prefix>/Cellar/<formula>/<version>`
-/// and deletes the old directory after an upgrade, so the resolved path of the
-/// running binary goes stale. `<prefix>/opt/<formula>` is the symlink Homebrew
-/// repoints at the linked version. Any other path is returned unchanged.
-pub fn stable_exe_path(exe: &Path) -> PathBuf {
-    homebrew_opt(exe).map_or_else(|| exe.to_path_buf(), |opt| opt.probe)
-}
-
 /// Directory entry to watch and the path to probe for a replacement binary.
 #[derive(Debug, PartialEq, Eq)]
 struct WatchTarget {
@@ -135,32 +117,14 @@ struct WatchTarget {
     probe: PathBuf,
 }
 
-/// Match `<prefix>/Cellar/<formula>/<version>/bin/<file>` and describe the
-/// `<prefix>/opt/<formula>` symlink that Homebrew replaces when it links a
-/// new version.
-fn homebrew_opt(exe: &Path) -> Option<WatchTarget> {
-    let file = exe.file_name()?;
-    let bin = exe.parent()?;
-    let keg = bin.parent()?;
-    let formula_dir = keg.parent()?;
-    let cellar = formula_dir.parent()?;
-    let prefix = cellar.parent()?;
-    let formula = formula_dir.file_name()?;
-    if bin.file_name()? != "bin" || cellar.file_name()? != "Cellar" || keg.file_name().is_none() {
-        return None;
-    }
-    let dir = prefix.join("opt");
-    let probe = dir.join(formula).join("bin").join(file);
-    Some(WatchTarget {
-        dir,
-        name: formula.as_bytes().to_vec(),
-        probe,
-    })
-}
-
 fn watch_target(exe: &Path) -> Option<WatchTarget> {
-    if let Some(opt) = homebrew_opt(exe) {
-        return Some(opt);
+    if let Some(probe) = homebrew_opt(exe) {
+        let opt = probe.parent()?.parent()?;
+        return Some(WatchTarget {
+            dir: opt.parent()?.to_path_buf(),
+            name: opt.file_name()?.as_bytes().to_vec(),
+            probe,
+        });
     }
     Some(WatchTarget {
         dir: exe.parent()?.to_path_buf(),
@@ -263,33 +227,6 @@ fn set_cloexec(fd: RawFd, on: bool) {
         FdFlags::empty()
     };
     let _ = rustix::io::fcntl_setfd(fd, flags);
-}
-
-fn probe_version(exe: &Path) -> Result<u32> {
-    let mut child = Command::new(exe)
-        .args(["daemon", "--handover-version"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("run new binary")?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("new binary did not answer the version probe");
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let mut out = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut out)?;
-    out.trim()
-        .parse()
-        .context("new binary does not support handover")
 }
 
 fn snap_state(st: &State, fds: &mut Vec<RawFd>) -> FsSnap {
@@ -668,35 +605,6 @@ pub(crate) fn resume_inner(
 mod tests {
     use super::*;
     use crate::shared::Kind;
-
-    #[test]
-    fn stable_exe_path_maps_homebrew_cellar_to_opt() {
-        for prefix in ["/home/linuxbrew/.linuxbrew", "/opt/homebrew"] {
-            let exe = PathBuf::from(format!(
-                "{prefix}/Cellar/agy-accounts/0.2.0/bin/agy-accounts"
-            ));
-            assert_eq!(
-                stable_exe_path(&exe),
-                PathBuf::from(format!("{prefix}/opt/agy-accounts/bin/agy-accounts"))
-            );
-        }
-    }
-
-    #[test]
-    fn stable_exe_path_keeps_other_paths() {
-        for raw in [
-            "/home/u/.local/bin/agy-accounts",
-            "/usr/local/bin/agy-accounts",
-            "/Cellar/agy-accounts/0.2.0/agy-accounts",
-            "/brew/Cellar/agy-accounts/0.2.0/libexec/agy-accounts",
-            "/brew/Cellar/agy-accounts/bin/agy-accounts",
-            "/brew/NotCellar/agy-accounts/0.2.0/bin/agy-accounts",
-            "agy-accounts",
-            "",
-        ] {
-            assert_eq!(stable_exe_path(Path::new(raw)), PathBuf::from(raw), "{raw}");
-        }
-    }
 
     #[test]
     fn watch_target_follows_opt_symlink_under_homebrew() {

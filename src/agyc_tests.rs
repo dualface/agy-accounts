@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io::BufReader;
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -156,7 +156,6 @@ impl TestDaemon {
         let sock = paths.socket();
         let _ = fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
-        #[cfg(target_os = "linux")]
         let lock = File::create(paths.lock()).unwrap();
         let daemon = Arc::new(Daemon {
             shared: Arc::new(Shared::new(paths.real.clone())),
@@ -166,9 +165,7 @@ impl TestDaemon {
             mounts: Mutex::new(HashMap::new()),
             setup_lock: Mutex::new(()),
             conns: Mutex::new(HashMap::new()),
-            #[cfg(target_os = "linux")]
             listener_fd: listener.as_raw_fd(),
-            #[cfg(target_os = "linux")]
             lock_fd: OwnedFd::from(lock),
             handovers: 0,
             wake: (Mutex::new(false), Condvar::new()),

@@ -6,6 +6,9 @@ mod daemon;
 mod fs;
 #[cfg(target_os = "linux")]
 mod handover;
+#[cfg(target_os = "macos")]
+#[path = "macos_handover.rs"]
+mod handover;
 #[cfg(target_os = "linux")]
 mod helper;
 mod home;
@@ -23,6 +26,7 @@ mod setup;
 #[path = "macos.rs"]
 mod setup;
 mod shared;
+mod upgrade;
 mod usage;
 
 use std::env;
@@ -55,7 +59,9 @@ const ABOUT: &str = "Run agy under several accounts at once with shared conversa
 const LONG_ABOUT: &str = "Run agy with a private Gemini directory and file-based login per account.
 Share conversations and plugins, and merge settings, keybindings and history.
 Use agy-<N> to choose an account or agyc to select by plan and quota.
-Requires agy with --gemini_dir and AGY_CLI_FORCE_FILE_TOKEN_STORAGE support.";
+Requires agy with --gemini_dir and AGY_CLI_FORCE_FILE_TOKEN_STORAGE support.
+Compatible upgrades keep sessions running. For older or incompatible daemons,
+wait for sessions to finish, then run agy-accounts stop once.";
 
 #[cfg(target_os = "linux")]
 const LONG_ABOUT: &str = "\
@@ -310,11 +316,9 @@ enum Cmd {
     /// Run the daemon in the foreground (started automatically).
     #[command(hide = true)]
     Daemon {
-        #[cfg(target_os = "linux")]
         /// Resume from a handover state descriptor (internal).
         #[arg(long)]
         resume_fd: Option<i32>,
-        #[cfg(target_os = "linux")]
         /// Print the supported handover state version and exit (internal).
         #[arg(long)]
         handover_version: bool,
@@ -373,7 +377,6 @@ fn real_main() -> Result<i32> {
         } => plan_cmd(&paths, account, plan, clear, json),
         Cmd::Select { model, json } => select_cmd(&paths, model, json),
         Cmd::Usage { json } => show_usage(&paths, json),
-        #[cfg(target_os = "linux")]
         Cmd::Daemon {
             handover_version: true,
             ..
@@ -381,7 +384,6 @@ fn real_main() -> Result<i32> {
             println!("{}", handover::STATE_VERSION);
             Ok(0)
         }
-        #[cfg(target_os = "linux")]
         Cmd::Daemon {
             resume_fd: Some(fd),
             ..
@@ -475,11 +477,10 @@ fn stop(paths: &Paths, force: bool, as_json: bool) -> Result<i32> {
 
 fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Result<i32> {
     let dir = dir.unwrap_or_else(|| paths.home.join(".local/bin"));
-    let exe = env::current_exe()?.canonicalize()?;
+    let installed = env::current_exe()?.canonicalize()?;
     // Link through Homebrew's opt symlink so upgrades do not leave the links
     // pointing into a deleted versioned directory.
-    #[cfg(target_os = "linux")]
-    let exe = handover::stable_exe_path(&exe);
+    let exe = upgrade::stable_exe_path(&installed);
     std::fs::create_dir_all(&dir)?;
     let links: Vec<_> = (1..=count)
         .map(|n| dir.join(format!("agy-{n}")))
@@ -490,7 +491,7 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
     let mut missing = Vec::new();
     for link in &links {
         match std::fs::symlink_metadata(link) {
-            Ok(m) if m.is_symlink() && link.canonicalize().as_ref().ok() == Some(&exe) => (),
+            Ok(m) if m.is_symlink() && link.canonicalize().as_ref().ok() == Some(&installed) => (),
             Ok(_) => bail!("refusing to replace existing command {}", link.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(link),
             Err(e) => return Err(e).with_context(|| format!("check {}", link.display())),

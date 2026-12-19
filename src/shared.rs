@@ -16,7 +16,6 @@ use crate::log;
 use crate::merge::{merge_json, merge_lines};
 use crate::proto::InstanceStatus;
 
-#[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,7 +69,6 @@ pub struct Shared {
     write_lock: Mutex<()>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct InstanceSnap {
     pub id: u64,
@@ -78,14 +76,15 @@ pub struct InstanceSnap {
     pub pid: u32,
     pub cwd: String,
     pub started_unix: u64,
+    #[cfg(target_os = "linux")]
     pub bases: Vec<(String, Vec<u8>)>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegistrySnap {
     pub next_id: u64,
     pub instances: Vec<InstanceSnap>,
+    #[cfg(target_os = "linux")]
     pub fallback: Vec<(u32, String, Vec<u8>)>,
 }
 
@@ -94,7 +93,6 @@ fn static_name(name: &str) -> Option<&'static str> {
     shared_kind(name).map(|(n, _)| n)
 }
 
-#[cfg(target_os = "linux")]
 impl Shared {
     pub fn snapshot(&self) -> RegistrySnap {
         let reg = self.registry.lock().unwrap();
@@ -109,6 +107,7 @@ impl Shared {
                     pid: i.pid,
                     cwd: i.cwd.clone(),
                     started_unix: i.started_unix,
+                    #[cfg(target_os = "linux")]
                     bases: i
                         .bases
                         .iter()
@@ -116,6 +115,7 @@ impl Shared {
                         .collect(),
                 })
                 .collect(),
+            #[cfg(target_os = "linux")]
             fallback: reg
                 .fallback
                 .iter()
@@ -124,12 +124,13 @@ impl Shared {
         }
     }
 
-    pub fn restore(real: PathBuf, snap: RegistrySnap) -> Self {
+    pub fn restore(_real: PathBuf, snap: RegistrySnap) -> Self {
         let mut reg = Registry {
             next_id: snap.next_id,
             ..Registry::default()
         };
         for i in snap.instances {
+            #[cfg(target_os = "linux")]
             let bases = i
                 .bases
                 .into_iter()
@@ -142,18 +143,22 @@ impl Shared {
                     pid: i.pid,
                     cwd: i.cwd,
                     started_unix: i.started_unix,
+                    #[cfg(target_os = "linux")]
                     bases,
                 },
             );
         }
+        #[cfg(target_os = "linux")]
         for (a, n, v) in snap.fallback {
             if let Some(n) = static_name(&n) {
                 reg.fallback.insert((a, n), v);
             }
         }
         Self {
-            real,
+            #[cfg(target_os = "linux")]
+            real: _real,
             registry: Mutex::new(reg),
+            #[cfg(target_os = "linux")]
             write_lock: Mutex::new(()),
         }
     }
