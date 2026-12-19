@@ -150,6 +150,38 @@ fn concurrent_links_share_only_selected_paths_and_merge_independent_changes() {
 }
 
 #[test]
+fn config_links_survive_agy_migration_and_repeated_launches() {
+    let f = Fixture::new("migration");
+    let legacy = f.0.join(".gemini/antigravity-cli/plugins");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("keep"), "installed").unwrap();
+    f.ok(&["run", "1", "--", "-p", "before"]);
+    let shared = f.0.join(".gemini/config");
+    let local = f.store(1).join("plugins");
+    // Mirror agy's migration of the old CLI entry on its first usage query.
+    fs::rename(&local, shared.join("plugins")).unwrap();
+    symlink(f.0.join(".agy-accounts/1/gemini/config/plugins"), &local).unwrap();
+    for n in [1, 2] {
+        f.ok(&["run", &n.to_string(), "--", "-p", "after"]);
+        assert_eq!(
+            fs::read(f.store(n).join("plugins/keep")).unwrap(),
+            b"installed"
+        );
+        for name in ["agents", "skills", "workflows"] {
+            assert_eq!(
+                fs::canonicalize(f.store(n).join(name)).unwrap(),
+                fs::canonicalize(shared.join(name)).unwrap()
+            );
+        }
+    }
+    fs::remove_file(shared.join("plugins")).unwrap();
+    symlink(f.store(1).join("daemon"), shared.join("plugins")).unwrap();
+    let out = f.entry("agy-1").args(["-p", "reject"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected shared config link"));
+}
+
+#[test]
 fn agyc_starts_daemon_polls_profile_and_preserves_stdout() {
     let f = Fixture::new("auto");
     fs::create_dir_all(f.store(2)).unwrap();

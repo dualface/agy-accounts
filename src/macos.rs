@@ -19,10 +19,6 @@ const CLI_DIRS: &[&str] = &[
     "conversations",
     "conversations_precompact",
     "brain",
-    "plugins",
-    "agents",
-    "skills",
-    "workflows",
     "media_cas",
     "cache",
 ];
@@ -93,6 +89,33 @@ fn link_shared(real: &Path, link: &Path) -> Result<()> {
     }
 }
 
+// agy 1.6.1 moves these entries to gemini/config and replaces the old
+// paths with links. Use that layout from the start on a fresh installation.
+// Older installations may still have content at the original CLI path.
+fn link_config_dir(paths: &Paths, ap: &crate::paths::AccountPaths, name: &str) -> Result<()> {
+    let legacy = paths.real.join(name);
+    let shared = paths.real_gemini.join("config").join(name);
+    let local = ap.store.join(name);
+    if shared.is_symlink() {
+        // If agy moved our old link into config, only accept its exact target.
+        ensure!(
+            fs::read_link(&shared)? == legacy,
+            "unexpected shared config link: {}",
+            shared.display()
+        );
+        directory(&legacy, false)?;
+        if fs::read_link(&local).as_deref().ok() == Some(&legacy) {
+            return Ok(());
+        }
+    } else if !shared.try_exists()? && legacy.is_dir() && !legacy.is_symlink() {
+        directory(&legacy, false)?;
+        return link_shared(&legacy, &local);
+    } else {
+        directory(&shared, false)?;
+    }
+    link_shared(&ap.gemini.join("config").join(name), &local)
+}
+
 pub fn prepare(paths: &Paths, n: u32, idle: bool) -> Result<()> {
     preflight(paths, n)?;
     let ap = paths.account(n);
@@ -107,6 +130,9 @@ pub fn prepare(paths: &Paths, n: u32, idle: bool) -> Result<()> {
         if file.is_file() {
             link_shared(&file, &ap.gemini.join(name))?;
         }
+    }
+    for name in ["plugins", "agents", "skills", "workflows"] {
+        link_config_dir(paths, &ap, name)?;
     }
     for name in CLI_DIRS {
         let real = paths.real.join(name);
