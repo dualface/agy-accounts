@@ -744,7 +744,8 @@ mod tests {
             Path::new("/h/.agy-accounts/3/usage-poll.log"),
             Path::new("/h"),
         );
-        assert_eq!(cmd.get_program(), SELF_EXE);
+        // A literal, so a change of SELF_EXE to a disk path fails here.
+        assert_eq!(cmd.get_program(), "/proc/self/exe");
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(
             args,
@@ -759,6 +760,64 @@ mod tests {
             ]
         );
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/h")));
+    }
+
+    const DELETED_IMAGE_ENV: &str = "AGY_ACCOUNTS_TEST_DELETED_IMAGE";
+
+    /// Run a copy of this test binary that deletes its own file and then
+    /// spawns the production poll command, as a daemon does after Homebrew
+    /// cleaned up its keg.
+    #[test]
+    fn poll_command_spawns_after_own_image_is_deleted() {
+        // The child's poll re-runs this binary with filters such as "usage",
+        // which select this test again; stop the recursion there.
+        if std::env::var_os(DELETED_IMAGE_ENV).is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "agy-accounts-deleted-image-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("image");
+        fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+        let out = Command::new(&image)
+            .args(["--exact", "usage::tests::deleted_image_child", "--ignored"])
+            .env(DELETED_IMAGE_ENV, &image)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Child half of `poll_command_spawns_after_own_image_is_deleted`.
+    #[test]
+    #[ignore = "run only by poll_command_spawns_after_own_image_is_deleted"]
+    fn deleted_image_child() {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(image) = std::env::var_os(DELETED_IMAGE_ENV) else {
+            return;
+        };
+        let image = Path::new(&image);
+        fs::remove_file(image).unwrap();
+        let own = fs::read_link("/proc/self/exe").unwrap();
+        assert!(
+            own.as_os_str().as_bytes().ends_with(b" (deleted)"),
+            "{own:?}"
+        );
+        let dir = image.parent().unwrap();
+        let status = poll_command(3, &dir.join("poll.log"), dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn poll from a deleted image");
+        assert!(status.success());
     }
 
     #[test]
