@@ -121,3 +121,37 @@ fn in_flight_login_change_discards_quota_and_keeps_reservations() {
     assert_eq!(td.daemon.reservations.lock().unwrap().len(), 1);
     fs::remove_dir_all(paths.home).unwrap();
 }
+
+#[test]
+fn batch_rechecks_earlier_logins_after_the_last_poll() {
+    let paths = temp_paths("batch");
+    for n in 1..=2 {
+        mark_logged_in(&paths, n);
+        write_usage(&paths, &fresh_record(n, full_groups(0.6, 1.0, 0.7, 1.0)));
+    }
+    let first = paths.account(1).store;
+    let _td = TestDaemon::start(
+        paths.clone(),
+        Some(Arc::new(move |n| {
+            if n == 2 {
+                fs::write(first.join("replacement"), []).unwrap();
+                fs::rename(
+                    first.join("replacement"),
+                    first.join(usage::UNIFIED_TOKEN_FILE),
+                )
+                .unwrap();
+            }
+            Ok(full_groups(1.0, 1.0, 1.0, 1.0))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(2),
+    );
+    let rows = refresh_usage(&paths, None).unwrap();
+    let stale = rows[0].1.as_ref().unwrap();
+    assert!(!stale.ok);
+    assert!(stale.groups.is_empty() && stale.last_success_at.is_none());
+    assert!(stale.error.as_ref().unwrap().contains("retry refresh"));
+    assert!(rows[1].1.as_ref().unwrap().ok);
+    assert_eq!(print_usage(&paths, &rows, true, true, true).unwrap(), 1);
+    fs::remove_dir_all(paths.home).unwrap();
+}

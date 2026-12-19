@@ -586,9 +586,13 @@ fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<UsageRow>> {
     let mut stream = launcher::connect_or_spawn(paths)?;
     proto::send(&mut stream, &Request::Refresh { account })?;
     match proto::recv(&mut BufReader::new(stream))? {
-        Some(Response::Refreshed { records }) => {
-            Ok(records.into_iter().map(|r| (r.account, Some(r))).collect())
-        }
+        Some(Response::Refreshed { records }) => Ok(records
+            .into_iter()
+            .map(|snapshot| {
+                let r = snapshot.into_refresh_result(paths);
+                (r.account, Some(r))
+            })
+            .collect()),
         Some(Response::Error { message }) => bail!("{message}"),
         Some(other) => bail!("unexpected daemon reply: {other:?}"),
         None => bail!("daemon closed the connection; if outdated, run agy-accounts restart"),

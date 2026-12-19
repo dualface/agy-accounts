@@ -276,12 +276,28 @@ fn login_version(store: &Path) -> Result<LoginVersion> {
     Ok(version)
 }
 
-#[derive(Serialize, Deserialize)]
-struct CachedRecord {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CachedRecord {
     #[serde(flatten)]
     record: Record,
     #[serde(default)]
     login_version: Option<LoginVersion>,
+}
+
+impl CachedRecord {
+    /// An early result may be obsolete by the time the last account finishes.
+    /// Recheck on receipt without substituting a later poll's cache entry.
+    pub(crate) fn into_refresh_result(self, paths: &Paths) -> Record {
+        let mut record = self.record;
+        let current = login_version(&paths.account(record.account).store);
+        if !current.is_ok_and(|v| Some(v) == self.login_version) {
+            record.ok = false;
+            record.error = Some("login changed or unavailable; retry refresh".into());
+            record.last_success_at = None;
+            record.groups.clear();
+        }
+        record
+    }
 }
 
 pub fn load(paths: &Paths, account: u32) -> Option<Record> {
@@ -368,7 +384,7 @@ pub(crate) fn publish_poll_result(
     account: u32,
     committed_at_start: &HashSet<u64>,
     result: Result<Vec<Group>>,
-) -> Result<Record> {
+) -> Result<CachedRecord> {
     let login = login_version(&d.paths.account(account).store)?;
     publish_for_login(d, account, committed_at_start, result, login)
 }
@@ -382,7 +398,7 @@ fn publish_for_login(
     committed_at_start: &HashSet<u64>,
     result: Result<Vec<Group>>,
     initial_login: LoginVersion,
-) -> Result<Record> {
+) -> Result<CachedRecord> {
     let now = Timestamp::now().to_string();
     #[cfg(target_os = "macos")]
     check_poll_paths(&d.paths, account)?;
@@ -433,10 +449,11 @@ fn publish_for_login(
         anyhow::ensure!(login_version(&store)? == login, "login changed during poll; retry refresh");
         Ok(())
     };
-    let latest_bytes = serde_json::to_vec_pretty(&CachedRecord {
-        record: rec.clone(),
+    let snapshot = CachedRecord {
+        record: rec,
         login_version: Some(login.clone()),
-    })?;
+    };
+    let latest_bytes = serde_json::to_vec_pretty(&snapshot)?;
     {
         let mut book = d.reservations.lock().unwrap();
         check_login()?;
@@ -446,8 +463,8 @@ fn publish_for_login(
             book.clear_covered(account, covered_groups, committed_at_start);
         }
     }
-    append_history(&dir, &rec)?;
-    Ok(rec)
+    append_history(&dir, &snapshot.record)?;
+    Ok(snapshot)
 }
 
 fn poll_one(d: &Daemon, account: u32) {

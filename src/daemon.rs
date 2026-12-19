@@ -221,7 +221,7 @@ impl Daemon {
         self.wait_for_usage(&stale).map(|_| ())
     }
 
-    fn wait_for_usage(&self, accounts: &[u32]) -> Result<Vec<usage::Record>> {
+    fn wait_for_usage(&self, accounts: &[u32]) -> Result<Vec<usage::CachedRecord>> {
         self.refresh.request_and_wait(
             || self.wake_poller(),
             accounts,

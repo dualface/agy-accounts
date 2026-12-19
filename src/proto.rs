@@ -57,7 +57,7 @@ pub enum Response {
     },
     AcquireFailed(Box<SelectionReport>),
     Refreshed {
-        records: Vec<crate::usage::Record>,
+        records: Vec<crate::usage::CachedRecord>,
     },
     Status(StatusReport),
     Stopping,

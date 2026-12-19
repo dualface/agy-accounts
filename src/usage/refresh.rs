@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
-use super::Record;
+use super::CachedRecord;
 
-type PollResult = Arc<OnceLock<Result<Record, String>>>;
+type PollResult = Arc<OnceLock<Result<CachedRecord, String>>>;
 
 #[derive(Default)]
 struct RefreshState {
@@ -39,7 +39,7 @@ impl RefreshCoordinator {
         wake: impl Fn(),
         accounts: &[u32],
         per_account_timeout: Duration,
-    ) -> Result<Vec<Record>> {
+    ) -> Result<Vec<CachedRecord>> {
         if accounts.is_empty() {
             return Ok(Vec::new());
         }
@@ -106,7 +106,7 @@ impl RefreshCoordinator {
         st.in_flight = Some(account);
     }
 
-    pub fn finish(&self, account: u32, recorded: Result<Record>) {
+    pub fn finish(&self, account: u32, recorded: Result<CachedRecord>) {
         let mut st = self.state.lock().unwrap();
         if st.in_flight == Some(account) {
             st.in_flight = None;
