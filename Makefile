@@ -3,7 +3,7 @@ ACCOUNTS ?= 3
 OS := $(shell uname -s)
 MOUNT_HELPER := /usr/local/libexec/agy-mount-$(shell id -u)
 
-.PHONY: build install install-helper uninstall-helper
+.PHONY: build install install-helper uninstall-helper release
 
 build:
 ifeq ($(OS),Darwin)
@@ -40,3 +40,7 @@ install:
 ifeq ($(OS),Linux)
 	$(MAKE) install-helper
 endif
+
+release:
+	@test -n "$(VERSION)" || { echo "usage: make release VERSION=X.Y.Z" >&2; exit 2; }
+	scripts/release.sh "$(VERSION)"
