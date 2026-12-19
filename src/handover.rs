@@ -107,16 +107,9 @@ fn ident(path: &Path) -> Option<Ident> {
     Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 
-/// Watches the daemon's own executable for replacement.
-struct ExeWatch {
-    path: PathBuf,
-    current: Option<Ident>,
-    rejected: Option<Ident>,
-}
-
 /// Path of the running executable, without the " (deleted)" marker the
 /// kernel appends once the file has been replaced.
-pub fn current_exe_path() -> PathBuf {
+fn current_exe_path() -> PathBuf {
     let raw = fs::read_link("/proc/self/exe").unwrap_or_default();
     let s = raw.as_os_str().as_bytes();
     PathBuf::from(std::ffi::OsString::from_vec(
@@ -124,72 +117,137 @@ pub fn current_exe_path() -> PathBuf {
     ))
 }
 
+/// Path that keeps naming the installed binary across upgrades.
+///
+/// Homebrew installs each version under `<prefix>/Cellar/<formula>/<version>`
+/// and deletes the old directory after an upgrade, so the resolved path of the
+/// running binary goes stale. `<prefix>/opt/<formula>` is the symlink Homebrew
+/// repoints at the linked version. Any other path is returned unchanged.
+pub fn stable_exe_path(exe: &Path) -> PathBuf {
+    homebrew_opt(exe).map_or_else(|| exe.to_path_buf(), |opt| opt.probe)
+}
+
+/// Directory entry to watch and the path to probe for a replacement binary.
+#[derive(Debug, PartialEq, Eq)]
+struct WatchTarget {
+    dir: PathBuf,
+    name: Vec<u8>,
+    probe: PathBuf,
+}
+
+/// Match `<prefix>/Cellar/<formula>/<version>/bin/<file>` and describe the
+/// `<prefix>/opt/<formula>` symlink that Homebrew replaces when it links a
+/// new version.
+fn homebrew_opt(exe: &Path) -> Option<WatchTarget> {
+    let file = exe.file_name()?;
+    let bin = exe.parent()?;
+    let keg = bin.parent()?;
+    let formula_dir = keg.parent()?;
+    let cellar = formula_dir.parent()?;
+    let prefix = cellar.parent()?;
+    let formula = formula_dir.file_name()?;
+    if bin.file_name()? != "bin" || cellar.file_name()? != "Cellar" || keg.file_name().is_none() {
+        return None;
+    }
+    let dir = prefix.join("opt");
+    let probe = dir.join(formula).join("bin").join(file);
+    Some(WatchTarget {
+        dir,
+        name: formula.as_bytes().to_vec(),
+        probe,
+    })
+}
+
+fn watch_target(exe: &Path) -> Option<WatchTarget> {
+    if let Some(opt) = homebrew_opt(exe) {
+        return Some(opt);
+    }
+    Some(WatchTarget {
+        dir: exe.parent()?.to_path_buf(),
+        name: exe.file_name()?.as_bytes().to_vec(),
+        probe: exe.to_path_buf(),
+    })
+}
+
+/// Watches the daemon's own executable for replacement.
+struct ExeWatch {
+    /// Identity of the binary this process runs, `None` once it was deleted.
+    current: Option<Ident>,
+    rejected: Option<Ident>,
+}
+
 impl ExeWatch {
     fn new() -> Self {
         let deleted = fs::read_link("/proc/self/exe")
             .is_ok_and(|p| p.as_os_str().as_bytes().ends_with(b" (deleted)"));
-        let path = current_exe_path();
-        let current = if deleted { None } else { ident(&path) };
+        let current = if deleted {
+            None
+        } else {
+            ident(&current_exe_path())
+        };
         Self {
-            path,
             current,
             rejected: None,
         }
     }
 
-    /// The new binary's identity once it differs from the running one and has
-    /// stopped changing.
-    fn settled_replacement(&self) -> Option<Ident> {
-        let first = ident(&self.path)?;
+    /// The identity of the binary at `probe` once it differs from the running
+    /// one and has stopped changing.
+    fn settled_replacement(&self, probe: &Path) -> Option<Ident> {
+        let first = ident(probe)?;
         if Some(first) == self.current || Some(first) == self.rejected {
             return None;
         }
         thread::sleep(STABLE_FOR);
-        (ident(&self.path) == Some(first)).then_some(first)
+        (ident(probe) == Some(first)).then_some(first)
     }
 }
 
 /// Block on inotify for changes to the daemon's executable and hand over
 /// once a replacement has settled. Costs nothing while the binary is idle.
+///
+/// Under Homebrew the watch follows `<prefix>/opt/<formula>` rather than the
+/// versioned Cellar directory, which an upgrade never touches and its cleanup
+/// deletes. Since the probe resolves symlinks, a daemon that starts while opt
+/// already points at another version hands over at once.
 pub fn watch_exe(d: Arc<Daemon>) {
     let mut watch = ExeWatch::new();
-    let path = watch.path.clone();
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        log!("cannot watch executable {}", watch.path.display());
+    let exe = current_exe_path();
+    let Some(target) = watch_target(&exe) else {
+        log!("cannot watch executable {}", exe.display());
         return;
     };
-    let name = name.as_bytes().to_vec();
     let result = (|| -> rustix::io::Result<()> {
         let fd = inotify::init(inotify::CreateFlags::CLOEXEC)?;
         let flags = inotify::WatchFlags::CLOSE_WRITE
             | inotify::WatchFlags::MOVED_TO
             | inotify::WatchFlags::CREATE;
-        inotify::add_watch(&fd, dir, flags)?;
+        inotify::add_watch(&fd, &target.dir, flags)?;
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&fd, &mut buf);
-        if let Some(id) = watch.settled_replacement()
-            && let Err(e) = perform(&d, &path)
+        if let Some(id) = watch.settled_replacement(&target.probe)
+            && let Err(e) = perform(&d, &target.probe)
         {
             log!("handover failed, keeping current daemon: {e:#}");
             watch.rejected = Some(id);
         }
         loop {
             let event = reader.next()?;
-            if event.file_name().map(|n| n.to_bytes()) != Some(name.as_slice()) {
+            if event.file_name().map(|n| n.to_bytes()) != Some(target.name.as_slice()) {
                 continue;
             }
             thread::sleep(SETTLE);
-            let Some(id) = watch.settled_replacement() else {
+            let Some(id) = watch.settled_replacement(&target.probe) else {
                 continue;
             };
-            if let Err(e) = perform(&d, &path) {
+            if let Err(e) = perform(&d, &target.probe) {
                 log!("handover failed, keeping current daemon: {e:#}");
                 watch.rejected = Some(id);
             }
         }
     })();
     if let Err(e) = result {
-        log!("executable watch stopped: {e}");
+        log!("executable watch on {} stopped: {e}", target.dir.display());
     }
 }
 
@@ -606,6 +664,65 @@ pub(crate) fn resume_inner(
 mod tests {
     use super::*;
     use crate::shared::Kind;
+
+    #[test]
+    fn stable_exe_path_maps_homebrew_cellar_to_opt() {
+        for prefix in ["/home/linuxbrew/.linuxbrew", "/opt/homebrew"] {
+            let exe = PathBuf::from(format!(
+                "{prefix}/Cellar/agy-accounts/0.2.0/bin/agy-accounts"
+            ));
+            assert_eq!(
+                stable_exe_path(&exe),
+                PathBuf::from(format!("{prefix}/opt/agy-accounts/bin/agy-accounts"))
+            );
+        }
+    }
+
+    #[test]
+    fn stable_exe_path_keeps_other_paths() {
+        for raw in [
+            "/home/u/.local/bin/agy-accounts",
+            "/usr/local/bin/agy-accounts",
+            "/Cellar/agy-accounts/0.2.0/agy-accounts",
+            "/brew/Cellar/agy-accounts/0.2.0/libexec/agy-accounts",
+            "/brew/Cellar/agy-accounts/bin/agy-accounts",
+            "/brew/NotCellar/agy-accounts/0.2.0/bin/agy-accounts",
+            "agy-accounts",
+            "",
+        ] {
+            assert_eq!(stable_exe_path(Path::new(raw)), PathBuf::from(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn watch_target_follows_opt_symlink_under_homebrew() {
+        let target = watch_target(Path::new(
+            "/brew/Cellar/agy-accounts/0.2.1/bin/agy-accounts",
+        ))
+        .unwrap();
+        assert_eq!(
+            target,
+            WatchTarget {
+                dir: PathBuf::from("/brew/opt"),
+                name: b"agy-accounts".to_vec(),
+                probe: PathBuf::from("/brew/opt/agy-accounts/bin/agy-accounts"),
+            }
+        );
+    }
+
+    #[test]
+    fn watch_target_watches_executable_itself_elsewhere() {
+        let target = watch_target(Path::new("/home/u/.local/bin/agy-accounts")).unwrap();
+        assert_eq!(
+            target,
+            WatchTarget {
+                dir: PathBuf::from("/home/u/.local/bin"),
+                name: b"agy-accounts".to_vec(),
+                probe: PathBuf::from("/home/u/.local/bin/agy-accounts"),
+            }
+        );
+        assert_eq!(watch_target(Path::new("")), None);
+    }
 
     #[test]
     fn fs_state_round_trips() {

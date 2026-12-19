@@ -71,6 +71,19 @@ agy-accounts install-helper
 
 Homebrew 会安装 `agy-accounts`、`libexec/agy-mount` 以及默认链接 `agy-1`、`agy-2`、`agy-3` 和 `agyc`。因为 Homebrew 安装过程不执行 `sudo`，安装后需运行一次 `agy-accounts install-helper` 完成挂载辅助程序的权限配置；通过 `brew upgrade agy-accounts` 升级后，如需同步更新挂载辅助程序，请再次运行 `agy-accounts install-helper`。卸载前可用 `agy-accounts uninstall-helper` 移除本用户的挂载辅助程序。
 
+后台服务跟随 Homebrew 的 `opt/agy-accounts` 链接。`brew upgrade` 切换版本后，后台服务自动切换到新版本，正在运行的 `agy` 不受影响；旧版本目录被清理后，额度查询照常进行。`agy-accounts link` 建立的链接也指向 `opt/agy-accounts`，升级后无需重建。
+
+> 从 0.2.0 升级时，正在运行的后台服务还不会跟随 `opt` 链接，需要手动过渡一次：
+>
+> ```bash
+> HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade agy-accounts
+> old=$(readlink -f /proc/$(pgrep -f 'agy-accounts daemon' | head -1)/exe)
+> ln -s "$(brew --prefix)/opt/agy-accounts/bin/agy-accounts" "${old}.new" && mv -T "${old}.new" "$old"
+> brew cleanup agy-accounts
+> ```
+>
+> `mv` 替换旧路径后，后台服务切换到新版本。确认 `agy-accounts status` 显示新版本后再清理。
+
 ### 从源码安装
 
 从源码构建安装（需 Rust）：

@@ -144,11 +144,12 @@ fn first_error_line(s: &str) -> String {
 
 pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let paths = &d.paths;
-    let exe = crate::handover::current_exe_path();
     let dir = paths.account(account).dir;
     let poll_log = dir.join(POLL_LOG);
     let _ = fs::remove_file(&poll_log);
-    let mut child = Command::new(exe);
+    // The daemon's own image stays executable through /proc/self/exe after an
+    // upgrade deletes its file, and the poll then speaks the daemon's protocol.
+    let mut child = Command::new("/proc/self/exe");
     child
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_CONNECTION")
