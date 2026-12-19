@@ -153,6 +153,47 @@ PATH="$T/passbin:$T/bin:$REAL_PATH" expect_fail "tag failure rolls back the comm
 git -C "$W" config --unset tag.gpgSign
 git -C "$W" config --unset gpg.program
 
+# Rollbacks touch only what the run created. A pre-commit hook edits an
+# unrelated tracked file and refuses the commit: the edit survives, the three
+# bumped files are restored.
+keep_edit() {
+	[ "$(git -C "$W" status --porcelain | tr '\n' ' ')" = " M LICENSE " ] &&
+		[ "$(git -C "$W" rev-parse HEAD)" = "$base" ] &&
+		! git -C "$W" rev-parse -q --verify "refs/tags/$TAG" >/dev/null
+}
+printf '#!/bin/sh\necho "hook edit" >>LICENSE\nexit 1\n' >"$W/.git/hooks/pre-commit"
+chmod +x "$W/.git/hooks/pre-commit"
+if PATH="$T/passbin:$T/bin:$REAL_PATH" run scripts/release.sh --no-wait "$NEXT"; then ko "refused commit (exit 0)"
+elif keep_edit; then ok "refused commit keeps unrelated edits and restores the bump"
+else ko "refused commit state"; git -C "$W" status --short; fi
+rm "$W/.git/hooks/pre-commit"
+git -C "$W" checkout -q -- LICENSE
+# A post-commit hook edits LICENSE, then the tag fails: the soft rollback
+# keeps the edit and drops the release commit.
+printf '#!/bin/sh\necho "hook edit" >>LICENSE\n' >"$W/.git/hooks/post-commit"
+chmod +x "$W/.git/hooks/post-commit"
+git -C "$W" config tag.gpgSign true
+git -C "$W" config gpg.program false
+if PATH="$T/passbin:$T/bin:$REAL_PATH" run scripts/release.sh --no-wait "$NEXT"; then ko "tag failure with edit (exit 0)"
+elif keep_edit && grep -q "rolled back: no local tag $TAG" "$T/out"; then ok "tag failure rollback keeps unrelated edits"
+else ko "tag failure with edit state"; git -C "$W" status --short; sed 's/^/    /' "$T/out"; fi
+rm "$W/.git/hooks/post-commit"
+git -C "$W" checkout -q -- LICENSE
+# A rollback step that fails is reported, not claimed as success: the broken
+# gpg also takes the index lock, so restoring the bumped files fails.
+printf '#!/bin/sh\ntouch "%s/.git/index.lock"\nexit 1\n' "$W" >"$T/lockgpg"
+chmod +x "$T/lockgpg"
+git -C "$W" config gpg.program "$T/lockgpg"
+if PATH="$T/passbin:$T/bin:$REAL_PATH" run scripts/release.sh --no-wait "$NEXT"; then ko "failed rollback (exit 0)"
+elif grep -q "rollback incomplete" "$T/out" && ! grep -q "rolled back: no local tag" "$T/out"; then ok "failed rollback step is reported"
+else ko "failed rollback report"; sed 's/^/    /' "$T/out"; fi
+rm -f "$W/.git/index.lock"
+git -C "$W" config --unset tag.gpgSign
+git -C "$W" config --unset gpg.program
+git -C "$W" checkout -q "$base" -- Cargo.toml Cargo.lock README.md
+[ -z "$(git -C "$W" status --porcelain)" ] && [ "$(git -C "$W" rev-parse HEAD)" = "$base" ] ||
+	{ ko "state after failed rollback test"; git -C "$W" status --short; }
+
 # --- a push whose tag update is refused leaves origin untouched (atomic) and
 # rolls back locally; then the rerun succeeds (real cargo)
 origin_main="$(git -C "$T/origin.git" rev-parse main)"

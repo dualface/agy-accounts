@@ -95,22 +95,43 @@ cd "$root"
 
 workdir="$(mktemp -d)"
 # rollback: 0 nothing to undo; 1 the bump is written; 2 the release commit
-# and maybe the tag exist but the push has not succeeded. Any exit in that
-# window restores the state from before the run, so the same command can run
-# again.
+# ($release_commit) exists, maybe with the tag, but the push has not
+# succeeded. Any exit in that window undoes only what this run created: the
+# tag, the commit and the three bumped files. Other files are left alone.
 rollback=0
+release_commit=
+restore_bump_files() {
+	git checkout --quiet "$base" -- "${BUMP_FILES[@]}"
+}
+undo_release() {
+	local ok=1
+	if [ "$(git rev-parse --quiet --verify "refs/tags/$tag^{commit}" 2>/dev/null)" = "$release_commit" ]; then
+		git tag -d "$tag" >/dev/null || { ok=0; printf 'rollback: could not delete the local tag %s\n' "$tag" >&2; }
+	fi
+	if [ "$(git rev-parse HEAD)" = "$release_commit" ]; then
+		# Soft reset plus restoring the three files keeps any other change.
+		if ! git reset --quiet --soft "$base"; then
+			ok=0
+			printf 'rollback: could not move %s back to %s; HEAD is %s\n' "$BRANCH" "${base:0:12}" "$(git rev-parse --short HEAD)" >&2
+		elif ! restore_bump_files; then
+			ok=0
+			printf 'rollback: %s is back at %s, but %s still hold the bump; restore them with: git checkout %s -- %s\n' \
+				"$BRANCH" "${base:0:12}" "${BUMP_FILES[*]}" "${base:0:12}" "${BUMP_FILES[*]}" >&2
+		fi
+	else
+		ok=0
+		printf 'rollback: HEAD moved away from the release commit %s; left it as is\n' "${release_commit:0:12}" >&2
+	fi
+	if [ "$ok" -eq 1 ]; then
+		printf 'rolled back: no local tag %s, %s reset to %s\n' "$tag" "$BRANCH" "${base:0:12}" >&2
+	else
+		printf 'rollback incomplete: fix the state above by hand before running the same command again\n' >&2
+	fi
+}
 cleanup() {
 	case "$rollback" in
-	1) git checkout --quiet -- "${BUMP_FILES[@]}" || true ;;
-	2)
-		if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
-			git tag -d "$tag" >/dev/null || true
-		fi
-		# The tree was clean at $base, so the hard reset drops only the
-		# release commit.
-		git reset --quiet --hard "$base" || true
-		printf 'rolled back: no local tag %s, %s reset to %s\n' "$tag" "$BRANCH" "${base:0:12}" >&2
-		;;
+	1) restore_bump_files || printf 'rollback: could not restore %s\n' "${BUMP_FILES[*]}" >&2 ;;
+	2) undo_release ;;
 	esac
 	rm -rf "$workdir"
 }
@@ -377,14 +398,15 @@ changed="$(git status --porcelain | awk '{ print $2 }' | sort | tr '\n' ' ')"
 	die "expected changes only in Cargo.lock Cargo.toml README.md, got: $changed"
 
 step "committing and tagging $tag"
-rollback=2
 git commit --quiet -m "Bump agy-accounts to $version" -- "${BUMP_FILES[@]}"
+release_commit="$(git rev-parse HEAD)"
+rollback=2
 git tag -a "$tag" -m "agy-accounts $version"
 
 step "pushing $BRANCH and $tag to $REMOTE"
 git push --atomic "$REMOTE" "refs/heads/$BRANCH:refs/heads/$BRANCH" "refs/tags/$tag:refs/tags/$tag" ||
-	die "push failed; the local release commit and tag are rolled back.
-Fix the cause and run the same command again. If $REMOTE did get $tag, run:
+	die "push failed; rolling back the local release commit and tag.
+Once the rollback reports success, fix the cause and run the same command again. If $REMOTE did get $tag, run:
   scripts/release.sh --resume $version"
 rollback=0
 
