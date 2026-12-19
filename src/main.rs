@@ -270,7 +270,8 @@ enum Cmd {
     #[command(
         long_about = "Create symlinks agy-1 .. agy-COUNT and agyc pointing at this\n\
             executable. Reuse links to this executable and refuse to replace\n\
-            other files or links.",
+            other files or links. Move links pinned to a Homebrew Cellar version\n\
+            aside before linking through opt.",
         after_help = LINK_EXAMPLES
     )]
     Link {
@@ -491,7 +492,19 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
     let mut missing = Vec::new();
     for link in &links {
         match std::fs::symlink_metadata(link) {
-            Ok(m) if m.is_symlink() && link.canonicalize().as_ref().ok() == Some(&installed) => (),
+            Ok(m) if m.is_symlink() && link.canonicalize().as_ref().ok() == Some(&installed) => {
+                if exe != installed {
+                    let target = std::fs::read_link(link)?;
+                    if upgrade::homebrew_opt(&target).is_some() {
+                        bail!(
+                            "{} points directly into Cellar at {}. Move the link aside and rerun link to use {}",
+                            link.display(),
+                            target.display(),
+                            exe.display()
+                        );
+                    }
+                }
+            }
             Ok(_) => bail!("refusing to replace existing command {}", link.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(link),
             Err(e) => return Err(e).with_context(|| format!("check {}", link.display())),

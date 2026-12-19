@@ -73,7 +73,7 @@ agy-1 login --status
 agy-2 login --status
 ```
 
-安装前请先检查目标目录。已有的同名脚本或指向其他程序的链接会阻止创建命令，请自行备份并移走冲突项后重试。指向当前程序的链接会保留。
+安装前请先检查目标目录。已有的同名脚本或指向其他程序的链接会阻止创建命令，请自行备份并移走冲突项后重试。指向当前程序的链接会保留。直接指向 Homebrew 版本目录的旧链接需要手工迁移，见下文。
 
 发布包含 macOS 的版本后，Apple Silicon 和 Intel 用户也可以用 `brew install dualface/tap/agy-accounts` 安装。
 
@@ -91,7 +91,7 @@ agy-2 login --status
 
 Homebrew 安装时，后台和 `agy-accounts link` 新建的链接通过 `opt/agy-accounts` 查找程序。若旧链接直接指向某个 `Cellar` 版本，请先用 `ls -l` 核对并移走这些链接，再运行 `agy-accounts link` 重建。该命令不会覆盖已有命令。
 
-若安装路径暂时不可用，后台会继续等待。若新版交接协议不兼容或版本检查失败，旧后台会继续运行。可查看 `~/.agy-accounts/daemon.log` 排查原因。确认新版可用后，等会话结束，运行 `agy-accounts stop` 再启动。
+若安装路径暂时不可用，后台会继续等待。额度轮询遇到程序路径缺失会重试约 3 秒。超过这个时间仍不可用时，本轮查询会记录失败，自动选号可能暂时跳过该账号，直至下一次查询成功。若新版交接协议不兼容或版本检查失败，旧后台会继续运行。可查看 `~/.agy-accounts/daemon.log` 排查原因。确认新版可用后，等会话结束，运行 `agy-accounts stop` 再启动。
 
 ### Linux
 

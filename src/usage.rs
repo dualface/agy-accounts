@@ -208,7 +208,11 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let mut child = {
         #[cfg(target_os = "linux")]
         let _spawn = d.spawn_lock.read().unwrap();
-        child.spawn().context("start usage poll")?
+        #[cfg(target_os = "linux")]
+        let result = child.spawn();
+        #[cfg(target_os = "macos")]
+        let result = crate::upgrade::spawn_poll(&mut child);
+        result.context("start usage poll")?
     };
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();

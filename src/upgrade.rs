@@ -89,6 +89,22 @@ pub(crate) fn probe_version(exe: &Path) -> Result<u32> {
         .context("new binary does not support handover")
 }
 
+/// Homebrew can briefly unlink opt while changing kegs. Retry only a
+/// missing executable, before a child has started. Otherwise a transient
+/// installation gap becomes a failed quota record and excludes the account.
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_poll(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

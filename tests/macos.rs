@@ -47,8 +47,10 @@ case "$1" in
         echo "$AGY_ACCOUNT" >> history.jsonl
         ;;
     -c)
-        test "$3" = -p
-        printf '%s:%s:%s\n' "$AGY_ACCOUNT" "$(cat "conversations/$2")" "$4"
+        # The fixture has just one conversation. -c does not take its ID.
+        test "$#" = 3
+        test "$2" = -p
+        printf '%s:%s:%s\n' "$AGY_ACCOUNT" "$(cat conversations/*)" "$3"
         ;;
     -p)
         printf '%s:%s\n' "$AGY_ACCOUNT" "$2"
@@ -458,7 +460,7 @@ fn brew_upgrade_keeps_connections_reservations_and_profile_sync() {
     );
     let second = f
         .cmd(bin.join("agy-2"))
-        .args(["-c", "1", "-p", "keep going"])
+        .args(["-c", "-p", "keep going"])
         .output()
         .unwrap();
     assert!(second.status.success(), "{second:?}");
@@ -560,7 +562,7 @@ exec "$HOME/cli" "$@"
     let opt = f.0.join("opt/agy-accounts");
     fs::remove_file(&opt).unwrap();
     fs::remove_dir_all(old).unwrap();
-    symlink(&replacement, opt).unwrap();
+    symlink(&replacement, &opt).unwrap();
     wait_for(|| {
         fs::read_to_string(f.0.join(".agy-accounts/daemon.log"))
             .unwrap_or_default()
@@ -569,7 +571,22 @@ exec "$HOME/cli" "$@"
     fs::write(f.0.join("go"), []).unwrap();
     let usage = f.0.join(".agy-accounts/1/usage.json");
     wait_for(|| usage.exists());
+    // Trigger another poll exactly while opt is missing. The daemon removes
+    // the old poll log just before attempting to spawn the CLI.
+    let poll_log = usage.with_file_name("usage-poll.log");
+    fs::write(&poll_log, []).unwrap();
+    fs::remove_file(&opt).unwrap();
     fs::remove_file(&usage).unwrap();
+    let mut retry = f
+        .cmd(BIN)
+        .args(["select", "--model", "gemini-4-neon"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(|| !poll_log.exists());
+    std::thread::sleep(Duration::from_millis(250));
+    symlink(&replacement, &opt).unwrap();
+    assert!(retry.wait().unwrap().success());
     assert_eq!(f.reserve_pct(), 0.0);
     assert!(f.0.join("used-new-cli").is_file());
     assert_eq!(f.status()["handovers"], 0);
@@ -591,4 +608,24 @@ exec "$HOME/cli" "$@"
     assert!(select.wait().unwrap().success());
     assert_eq!(f.wait_handover(1)["daemon_pid"], pid);
     assert!(usage.is_file());
+}
+
+#[test]
+fn brew_link_does_not_report_a_pinned_cellar_link_as_migrated() {
+    let f = Fixture::new("pinned");
+    let installed = f.link_keg("v1").join("bin/agy-accounts");
+    let bin = f.0.join("commands");
+    fs::create_dir(&bin).unwrap();
+    let pinned = bin.join("agy-2");
+    symlink(&installed, &pinned).unwrap();
+    let out = f
+        .cmd(&installed)
+        .args(["link", "--count", "2", "--dir"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Cellar"));
+    assert_eq!(fs::read_link(pinned).unwrap(), installed);
+    assert!(!bin.join("agy-1").is_symlink());
 }
