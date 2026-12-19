@@ -40,12 +40,42 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     }
     crate::home::validate(&paths.home)?;
     let root = crate::setup::private_root(paths)?;
-    let log = File::from(openat(
-        &root,
-        "daemon.log",
-        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::RUSR | Mode::WUSR,
-    )?);
+    // On Darwin simultaneous first opens of daemon.log with O_CREAT can
+    // return ENOENT. Elect one launcher before opening any shared file. The
+    // private directory fd holds the lock until we connect or return an error.
+    #[cfg(target_os = "macos")]
+    let deadline = Instant::now() + Duration::from_secs(5);
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::fs::{FlockOperation, flock};
+        loop {
+            let locked = match flock(&root, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::AGAIN) => false,
+                Err(e) => return Err(e).context("lock daemon startup directory"),
+            };
+            // Another launcher may have finished between connect and flock.
+            if let Some(s) = connect(paths) {
+                return Ok(s);
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for daemon startup");
+            }
+            if locked {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let log = File::from(
+        openat(
+            &root,
+            "daemon.log",
+            OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .context("open daemon.log")?,
+    );
     let exe = env::current_exe().context("locate own executable")?;
     #[cfg(target_os = "macos")]
     let exe = exe.canonicalize().context("resolve launcher symlink")?;
@@ -72,6 +102,7 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
         });
     }
     cmd.spawn().context("start daemon")?;
+    #[cfg(target_os = "linux")]
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some(s) = connect(paths) {

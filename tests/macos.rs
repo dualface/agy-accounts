@@ -111,6 +111,51 @@ fn wait_for(mut ok: impl FnMut() -> bool) {
 }
 
 #[test]
+fn cold_start_waits_for_the_launcher_and_opens_one_private_log() {
+    let f = Fixture::new("startup");
+    let root = f.0.join(".agy-accounts");
+    fs::create_dir(&root).unwrap();
+    let log = root.join("daemon.log");
+    // Simulate a launcher stalled before creating the log or socket. Other
+    // clients must time out without racing it to create the log.
+    let lock = fs::File::open(&root).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let out = f.entry("agy-1").args(["-p", "blocked"]).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("waiting for daemon startup"));
+    assert!(!log.exists());
+    drop(lock);
+
+    let mut children = Vec::new();
+    for n in [1, 2, 1, 2] {
+        children.push((
+            n,
+            f.entry(&format!("agy-{n}"))
+                .args(["-p", "ready"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+    }
+    for (n, child) in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, format!("{n}:ready\n").as_bytes());
+    }
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(log)
+            .unwrap()
+            .matches("daemon started (pid ")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn concurrent_links_share_only_selected_paths_and_merge_independent_changes() {
     let f = Fixture::new("merge");
     let real = f.0.join(".gemini/antigravity-cli");
