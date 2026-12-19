@@ -80,6 +80,8 @@ pub(crate) struct Daemon {
     pub(crate) test_skip_mount: bool,
     #[cfg(test)]
     pub(crate) test_handover_stopped: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_active_watchers: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) fn fuse_config(account: u32) -> Config {
@@ -148,6 +150,8 @@ pub fn run(paths: Paths) -> Result<()> {
         test_skip_mount: false,
         #[cfg(test)]
         test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        test_active_watchers: std::sync::atomic::AtomicUsize::new(0),
     });
     serve(daemon, listener)
 }
@@ -231,6 +235,20 @@ impl Daemon {
     }
 
     pub(crate) fn watch_instance_conn(&self, instance_id: u64, mut reader: BufReader<UnixStream>) {
+        #[cfg(test)]
+        struct WatcherGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        #[cfg(test)]
+        impl Drop for WatcherGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        #[cfg(test)]
+        let _watcher_guard = {
+            self.test_active_watchers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            WatcherGuard(&self.test_active_watchers)
+        };
         #[cfg(test)]
         let _ = reader
             .get_ref()

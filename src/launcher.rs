@@ -7,6 +7,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, IsTerminal};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -77,11 +78,11 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     ))
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|p| {
-        env::split_paths(&p)
+fn find_in_path_env(name: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    path_env.and_then(|p| {
+        env::split_paths(p)
             .map(|d| d.join(name))
-            .find(|c| c.is_file())
+            .find(|c| c.is_file() && access(c, Access::EXEC_OK).is_ok())
     })
 }
 
@@ -94,20 +95,37 @@ fn ensure_executable(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
-    if let Some(p) = env::var_os("AGY_BIN") {
+fn resolve_agy_binary(
+    agy_bin: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    home: &Path,
+) -> Result<PathBuf> {
+    if let Some(p) = agy_bin {
         let path = PathBuf::from(p);
-        ensure_executable(&path, "AGY_BIN")?;
-        return Ok(path);
+        let resolved = if !p.as_bytes().contains(&b'/') {
+            find_in_path_env(p, path_env)
+                .ok_or_else(|| anyhow!("AGY_BIN {} not found in PATH", path.display()))?
+        } else {
+            path
+        };
+        ensure_executable(&resolved, "AGY_BIN")?;
+        return Ok(resolved);
     }
-    let local = paths.home.join(".local/bin/agy");
+    let local = home.join(".local/bin/agy");
     if local.is_file() {
         ensure_executable(&local, "agy")?;
         return Ok(local);
     }
-    let found = find_in_path("agy").ok_or_else(|| anyhow!("agy not found; set AGY_BIN"))?;
+    let found = find_in_path_env(OsStr::new("agy"), path_env)
+        .ok_or_else(|| anyhow!("agy not found; set AGY_BIN"))?;
     ensure_executable(&found, "agy")?;
     Ok(found)
+}
+
+pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
+    let agy_bin = env::var_os("AGY_BIN");
+    let path_env = env::var_os("PATH");
+    resolve_agy_binary(agy_bin.as_deref(), path_env.as_deref(), &paths.home)
 }
 
 fn mount_helper_path() -> String {
@@ -484,5 +502,51 @@ mod tests {
         assert_eq!(account_from_argv0(OsStr::new("agy-0")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy-accounts")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy")), None);
+    }
+
+    #[test]
+    fn resolves_bare_agy_bin_via_path_and_checks_executability() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("agy-bin-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let wrapper = bin_dir.join("agy-wrapper");
+        std::fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let nonexec = bin_dir.join("agy-nonexec");
+        std::fs::write(&nonexec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let resolved = resolve_agy_binary(
+            Some(OsStr::new("agy-wrapper")),
+            Some(bin_dir.as_os_str()),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(resolved, wrapper);
+
+        assert!(
+            resolve_agy_binary(
+                Some(OsStr::new("agy-nonexec")),
+                Some(bin_dir.as_os_str()),
+                &dir,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_agy_binary(Some(nonexec.as_os_str()), Some(bin_dir.as_os_str()), &dir).is_err()
+        );
+        assert!(
+            resolve_agy_binary(
+                Some(OsStr::new("missing-wrapper")),
+                Some(bin_dir.as_os_str()),
+                &dir,
+            )
+            .is_err()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

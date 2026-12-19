@@ -170,6 +170,7 @@ impl TestDaemon {
             test_poller: poller,
             test_skip_mount: true,
             test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
+            test_active_watchers: std::sync::atomic::AtomicUsize::new(0),
         });
         Self::spawn_loops(Arc::clone(&daemon), listener);
         Self { daemon, paths }
@@ -780,7 +781,9 @@ fn production_handover_preserves_reservations_and_resumed_conn_controls() {
     td1.daemon
         .test_handover_stopped
         .store(true, Ordering::SeqCst);
-    thread::sleep(Duration::from_millis(60));
+    assert!(wait_until(Duration::from_secs(2), || {
+        td1.daemon.test_active_watchers.load(Ordering::SeqCst) == 0
+    }));
     let (daemon2, resumed_listener) =
         handover::resume_inner(paths2.clone(), memfd.into_raw_fd(), true).unwrap();
     TestDaemon::spawn_loops(Arc::clone(&daemon2), resumed_listener);

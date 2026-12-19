@@ -209,6 +209,21 @@ pub fn load(paths: &Paths, account: u32) -> Option<Record> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Normalize a cached record for public `usage --json` output so missing/null
+/// fractions keep the legacy numeric `0.0` contract while on-disk cache retains
+/// `None` for selection and reservation-coverage checks.
+pub fn public_record(rec: &Record) -> Record {
+    let mut out = rec.clone();
+    for g in &mut out.groups {
+        for b in &mut g.buckets {
+            if b.remaining_fraction.is_none() {
+                b.remaining_fraction = Some(0.0);
+            }
+        }
+    }
+    out
+}
+
 fn append_history(dir: &Path, rec: &Record) -> Result<()> {
     let mut line = if rec.ok {
         serde_json::to_vec(rec)?

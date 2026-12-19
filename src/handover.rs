@@ -583,6 +583,8 @@ pub(crate) fn resume_inner(
         test_skip_mount: _skip_mount,
         #[cfg(test)]
         test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        test_active_watchers: std::sync::atomic::AtomicUsize::new(0),
     });
     for (id, fd) in snap.conns {
         daemon.conns.lock().unwrap().insert(id, fd);

@@ -451,7 +451,7 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
                     "account": a,
                     "alias": aliases.get(a),
                     "plan": plans.get(a),
-                    "usage": r
+                    "usage": r.as_ref().map(usage::public_record)
                 })
             })
             .collect();

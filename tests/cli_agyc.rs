@@ -63,15 +63,17 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 1);
 
-    // 3) usage table shows PLAN column and usage --json includes plan (null when unset).
+    // 3) usage table shows PLAN column and usage --json includes plan (null when unset)
+    //    and keeps legacy numeric remaining_fraction (0.0) even when cache stores null.
     for n in [1u32, 2u32] {
         let dir = home.join(format!(".agy-accounts/{n}"));
         fs::create_dir_all(dir.join("store")).unwrap();
         fs::write(dir.join("store/antigravity-oauth-token-unified"), "tok").unwrap();
+        let five_h_frac = if n == 1 { "0.8" } else { "null" };
         fs::write(
             dir.join("usage.json"),
             format!(
-                r#"{{"account":{n},"polled_at":"2026-12-19T10:00:00Z","ok":true,"last_success_at":"2026-12-19T10:00:00Z","groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5}},{{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.8}}]}}]}}"#
+                r#"{{"account":{n},"polled_at":"2026-12-19T10:00:00Z","ok":true,"last_success_at":"2026-12-19T10:00:00Z","groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5}},{{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":{five_h_frac}}}]}}]}}"#
             ),
         )
         .unwrap();
@@ -90,6 +92,10 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert_eq!(accs[0]["plan"], "20x");
     assert_eq!(accs[1]["account"], 2);
     assert!(accs[1]["plan"].is_null());
+    assert_eq!(
+        accs[1]["usage"]["groups"][0]["buckets"][1]["remaining_fraction"].as_f64(),
+        Some(0.0)
+    );
 
     let out = Command::new(bin)
         .env("HOME", &home)
