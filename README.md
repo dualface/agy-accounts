@@ -37,6 +37,7 @@ work (agy-1)  20x   Gemini Models          weekly        14%  12-17 09:18 (in 4d
                     Gemini Models          5h            73%  12-12 11:18 (in 3m)
                     Claude and GPT models  weekly       100%  12-17 09:15 (in 4d22h)
                     Claude and GPT models  5h           100%
+
 home (agy-2)  5x    Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)   3m ago
                     Gemini Models          5h           100%
 ...

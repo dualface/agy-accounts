@@ -660,7 +660,11 @@ pub fn render(
         .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
-    for r in &rows {
+    for (i, r) in rows.iter().enumerate() {
+        // Only the first row for each account has a label in column zero.
+        if i > 1 && !r[0].is_empty() {
+            out.push('\n');
+        }
         let line: Vec<String> = r
             .iter()
             .enumerate()
@@ -817,7 +821,9 @@ mod tests {
         );
         assert!(out.lines().next().unwrap().starts_with("ACCOUNT"));
         assert!(out.lines().next().unwrap().contains("PLAN"));
-        assert!(out.contains("agy-1"));
+        assert!(out.lines().nth(1).unwrap().starts_with("agy-1"));
+        assert!(out.contains("\n\nwork (agy-2)"));
+        assert_eq!(out.lines().filter(|line| line.is_empty()).count(), 1);
         assert!(out.contains("20x"));
         assert!(out.contains("17%"));
         assert!(out.contains("work (agy-2): last poll failed"));
