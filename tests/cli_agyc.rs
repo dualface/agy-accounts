@@ -67,8 +67,13 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     //    and keeps legacy numeric remaining_fraction (0.0) even when cache stores null.
     for n in [1u32, 2u32] {
         let dir = home.join(format!(".agy-accounts/{n}"));
-        fs::create_dir_all(dir.join("store")).unwrap();
-        fs::write(dir.join("store/antigravity-oauth-token-unified"), "tok").unwrap();
+        let store = dir.join(if cfg!(target_os = "macos") {
+            "gemini/antigravity-cli"
+        } else {
+            "store"
+        });
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("antigravity-oauth-token-unified"), "tok").unwrap();
         let five_h_frac = if n == 1 { "0.8" } else { "null" };
         fs::write(
             dir.join("usage.json"),
@@ -136,6 +141,7 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn helper_subcommands_dispatch_without_home_env() {
     let bin = env!("CARGO_BIN_EXE_agy-accounts");

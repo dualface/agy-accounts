@@ -8,12 +8,14 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4", features = ["derive", "wrap_help"] }
-fuser = { version = "0.19", default-features = false }
 jiff = "1.1.1"
 libc = "0.2.191"
 rustix = { version = "1", features = ["fs", "process", "net", "mount", "event", "thread"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.19", default-features = false }
 
 # Vendored fuser 0.19.0 with Session::resume_fd / negotiated_state for
 # daemon handover (see vendor/fuser/PATCHES.md).

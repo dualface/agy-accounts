@@ -1,0 +1,270 @@
+//! macOS has no Linux mount namespace. Give agy its own Gemini directory,
+//! keeping HOME and all other tools' configuration paths unchanged.
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::merge::{merge_json, merge_lines};
+use crate::paths::Paths;
+use crate::shared::{Kind, SHARED_FILES, write_atomic};
+use crate::usage::{OAUTH_TOKEN_FILES, UNIFIED_SESSION_FILE};
+
+const CLI_DIRS: &[&str] = &[
+    "conversations",
+    "conversations_precompact",
+    "brain",
+    "plugins",
+    "agents",
+    "skills",
+    "workflows",
+    "media_cas",
+    "cache",
+];
+
+fn directory(path: &Path, private: bool) -> Result<File> {
+    // Parents are prepared in order, never create through an unchecked link.
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+    }
+    let f = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open directory {}", path.display()))?;
+    let meta = f.metadata()?;
+    ensure!(
+        meta.uid() == rustix::process::getuid().as_raw(),
+        "unexpected directory owner: {}",
+        path.display()
+    );
+    if private && meta.mode() & 0o777 != 0o700 {
+        f.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(f)
+}
+
+pub fn private_root(paths: &Paths) -> Result<File> {
+    directory(&paths.root, true)
+}
+
+pub fn runtime(paths: &Paths) -> Result<()> {
+    private_root(paths)?;
+    directory(&paths.runtime, true)?;
+    Ok(())
+}
+
+fn check_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            ensure!(
+                m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw(),
+                "expected an owned regular file: {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn preflight(paths: &Paths, n: u32) -> Result<()> {
+    let ap = paths.account(n);
+    private_root(paths)?;
+    for p in [&ap.dir, &ap.gemini, &ap.store] {
+        directory(p, true)?;
+    }
+    check_file(&ap.gemini.join(UNIFIED_SESSION_FILE))?;
+    for name in OAUTH_TOKEN_FILES
+        .into_iter()
+        .chain(["antigravity-oauth-token-unified-session"])
+    {
+        check_file(&ap.store.join(name))?;
+    }
+    directory(&ap.store.join("daemon"), true)?;
+    Ok(())
+}
+
+fn link_shared(real: &Path, link: &Path) -> Result<()> {
+    match symlink(real, link) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::read_link(link).as_deref().ok() == Some(real),
+                "refusing to replace unexpected profile entry {}",
+                link.display()
+            );
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("link {}", link.display())),
+    }
+}
+
+pub fn prepare(paths: &Paths, n: u32, idle: bool) -> Result<()> {
+    preflight(paths, n)?;
+    let ap = paths.account(n);
+    directory(&paths.real_gemini, false)?;
+    directory(&paths.real, false)?;
+    directory(&ap.dir.join("base"), true)?;
+    let config = paths.real_gemini.join("config");
+    directory(&config, false)?;
+    link_shared(&config, &ap.gemini.join("config"))?;
+    for name in ["AGENTS.md", "GEMINI.md"] {
+        let file = paths.real_gemini.join(name);
+        if file.is_file() {
+            link_shared(&file, &ap.gemini.join(name))?;
+        }
+    }
+    for name in CLI_DIRS {
+        let real = paths.real.join(name);
+        directory(&real, false)?;
+        link_shared(&real, &ap.store.join(name))?;
+    }
+    // Recover edits left by an interrupted daemon before refreshing idle copies.
+    flush(paths, n)?;
+    if idle {
+        for (name, kind) in SHARED_FILES {
+            let src = paths.real.join(name);
+            let local = ap.store.join(name);
+            let snapshot = ap.dir.join("base").join(name);
+            if check_file(&src)? {
+                let content = fs::read(src)?;
+                if kind == Kind::Json {
+                    merge_json(&content, None, &content)
+                        .with_context(|| format!("invalid shared {name}"))?;
+                }
+                if !check_file(&local)? || fs::read(&local)? != content {
+                    write_atomic(&local, &content)?;
+                }
+                if !check_file(&snapshot)? || fs::read(&snapshot)? != content {
+                    write_atomic(&snapshot, &content)?;
+                }
+            } else if check_file(&snapshot)? {
+                if check_file(&local)? {
+                    fs::remove_file(local)?;
+                }
+                fs::remove_file(snapshot)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Only the daemon writes these snapshots, under setup_lock. Never rewrite an
+// active profile from a host copy: the client may still be writing to it.
+pub fn flush(paths: &Paths, n: u32) -> Result<()> {
+    let ap = paths.account(n);
+    for (name, kind) in SHARED_FILES {
+        let local = ap.store.join(name);
+        if !check_file(&local)? {
+            continue;
+        }
+        let snapshot = ap.dir.join("base").join(name);
+        let new = fs::read(&local)?;
+        let base = if check_file(&snapshot)? {
+            fs::read(&snapshot)?
+        } else {
+            Vec::new()
+        };
+        if new == base {
+            continue;
+        }
+        let dst = paths.real.join(name);
+        let current = if check_file(&dst)? {
+            fs::read(&dst)?
+        } else {
+            Vec::new()
+        };
+        let merged = match kind {
+            Kind::Json => {
+                ensure!(
+                    !new.iter().all(u8::is_ascii_whitespace),
+                    "incomplete profile {name}"
+                );
+                merge_json(&current, Some(&base), &new)
+                    .with_context(|| format!("cannot merge {name}"))?
+            }
+            Kind::Lines => merge_lines(&current, Some(&base), &new),
+        };
+        if let Some(bytes) = merged {
+            write_atomic(&dst, &bytes)?;
+        }
+        write_atomic(&snapshot, &new)?;
+    }
+    Ok(())
+}
+
+pub fn command(agy: &Path, gemini: &Path) -> Command {
+    let mut cmd = Command::new(agy);
+    cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .arg("--gemini_dir")
+        .arg(gemini);
+    cmd
+}
+
+// These flags aren't public CLI contracts. An empty profile must report signed
+// out, even when a user has signed in via the system keychain.
+pub fn check_cli(paths: &Paths, agy: &Path, args: &[OsString]) -> Result<()> {
+    for arg in args {
+        let key = arg
+            .as_encoded_bytes()
+            .split(|c| *c == b'=')
+            .next()
+            .unwrap_or_default();
+        if matches!(
+            key,
+            b"-gemini_dir" | b"--gemini_dir" | b"-app_data_dir" | b"--app_data_dir"
+        ) {
+            bail!("agy-accounts manages --gemini_dir and --app_data_dir");
+        }
+    }
+    private_root(paths)?;
+    let probe = paths.root.join(format!(".probe-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&probe)?;
+    let outcome = probe_login(agy, &probe);
+    fs::remove_dir_all(&probe).context("remove empty profile probe")?;
+    outcome
+}
+
+fn probe_login(agy: &Path, profile: &Path) -> Result<()> {
+    let mut child = command(agy, profile)
+        .args(["login", "--status"])
+        .current_dir(profile)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("probe agy profile support")?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut msg = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .take(4096)
+                .read_to_string(&mut msg)?;
+            ensure!(
+                status.code() == Some(1) && msg.contains("not signed in"),
+                "agy did not report an empty login profile; check --gemini_dir and file token support"
+            );
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            child.wait()?;
+            bail!("agy login profile check timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

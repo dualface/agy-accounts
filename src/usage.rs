@@ -37,10 +37,7 @@ const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
 const LATEST: &str = "usage.json";
 const HISTORY: &str = "usage-history.jsonl";
 const POLL_LOG: &str = "usage-poll.log";
-pub const OAUTH_TOKEN_FILES: [&str; 2] = [
-    "antigravity-oauth-token",
-    "antigravity-oauth-token-unified",
-];
+pub const OAUTH_TOKEN_FILES: [&str; 2] = ["antigravity-oauth-token", UNIFIED_TOKEN_FILE];
 pub const UNIFIED_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
 pub const UNIFIED_SESSION_FILE: &str = "antigravity-unified-session";
 
@@ -144,7 +141,10 @@ fn first_error_line(s: &str) -> String {
 
 pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let paths = &d.paths;
+    #[cfg(target_os = "linux")]
     let exe = crate::handover::current_exe_path();
+    #[cfg(target_os = "macos")]
+    let exe = std::env::current_exe()?;
     let dir = paths.account(account).dir;
     let poll_log = dir.join(POLL_LOG);
     let _ = fs::remove_file(&poll_log);
@@ -494,6 +494,7 @@ fn next_round(now: i64, last_start: Option<i64>, active: impl FnOnce() -> bool) 
 }
 
 /// True when any process runs the agy binary.
+#[cfg(target_os = "linux")]
 fn agy_running(paths: &Paths) -> bool {
     let Ok(agy) = crate::launcher::agy_binary(paths) else {
         return false;
@@ -537,7 +538,10 @@ pub fn poll_loop(d: Arc<Daemon>) {
         }
         let now = Timestamp::now().as_second();
         let last = last_round_start(&d.paths, &accounts);
+        #[cfg(target_os = "linux")]
         let active = || d.shared.total_instances() > 0 || agy_running(&d.paths);
+        #[cfg(target_os = "macos")]
+        let active = || d.shared.total_instances() > 0;
         if let Next::Wait(secs) = next_round(now, last, active) {
             d.wait_poll_wake(Duration::from_secs(secs as u64));
             continue;
@@ -780,6 +784,7 @@ mod tests {
         assert_eq!(next_round(1900, Some(1000), || false), Next::Poll);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn detects_running_agy_binary() {
         let dir = std::env::temp_dir().join(format!("agy-accounts-test-{}", std::process::id()));
@@ -814,6 +819,7 @@ mod tests {
         let paths = Paths {
             real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
+            #[cfg(target_os = "linux")]
             real_cfg: home.join(".config/antigravity"),
             root: home.join(".agy-accounts"),
             runtime: home.join("run"),

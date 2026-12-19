@@ -15,7 +15,9 @@ pub use crate::model::{
     ModelGroup, ResolvedModel, classify_model, is_interactive, resolve_model,
     resolve_model_override,
 };
-pub use crate::reservation::{ReservationBook, ReservationBookSnap};
+pub use crate::reservation::ReservationBook;
+#[cfg(target_os = "linux")]
+pub use crate::reservation::ReservationBookSnap;
 
 /// Usage snapshot cache validity window (20 minutes).
 pub const CACHE_TTL_SECS: i64 = 20 * 60;

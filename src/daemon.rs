@@ -1,29 +1,38 @@
-//! Per-user daemon: owns the FUSE mounts and tracks running instances.
+//! Per-user daemon: tracks instances and owns Linux mounts or macOS profiles.
 //!
 //! Each launcher keeps its connection open while agy runs; EOF means the
 //! instance is gone. A mount is dropped once its account has had no
 //! instances for `UNMOUNT_GRACE`. While any account is logged in the daemon
 //! stays up to poll quota usage; otherwise it exits after `EXIT_IDLE` with
-//! nothing mounted. When its executable is replaced on disk, the daemon
+//! nothing mounted. On Linux, when its executable is replaced on disk, the daemon
 //! hands over to the new binary without unmounting (see `handover`).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::BufReader;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
 use fuser::{BackgroundSession, Config, InitFlags, MountOption, Session, Version};
 use jiff::Timestamp;
 
+#[cfg(target_os = "linux")]
 use crate::fs::{AgyFs, State};
+#[cfg(target_os = "linux")]
 use crate::handover;
 use crate::log;
 use crate::paths::Paths;
@@ -36,9 +45,11 @@ use crate::usage;
 
 const UNMOUNT_GRACE: Duration = Duration::from_secs(5);
 const EXIT_IDLE: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
 const UNMOUNT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_REFRESH_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
 
+#[cfg(target_os = "linux")]
 pub(crate) struct FuseMount {
     pub(crate) session: Option<BackgroundSession>,
     pub(crate) fuse_fd: OwnedFd,
@@ -48,7 +59,9 @@ pub(crate) struct FuseMount {
 }
 
 pub(crate) struct Mount {
+    #[cfg(target_os = "linux")]
     pub(crate) cli: FuseMount,
+    #[cfg(target_os = "linux")]
     pub(crate) gemini: Option<FuseMount>,
     pub(crate) idle_since: Option<Instant>,
 }
@@ -59,11 +72,14 @@ pub(crate) type TestPoller = Arc<dyn Fn(u32) -> Result<Vec<usage::Group>> + Send
 pub(crate) struct Daemon {
     pub(crate) paths: Paths,
     pub(crate) shared: Arc<Shared>,
+    #[cfg(target_os = "linux")]
     pub(crate) gate: Arc<RwLock<()>>,
     pub(crate) mounts: Mutex<HashMap<u32, Mount>>,
     pub(crate) setup_lock: Mutex<()>,
     pub(crate) conns: Mutex<HashMap<u64, RawFd>>,
+    #[cfg(target_os = "linux")]
     pub(crate) listener_fd: RawFd,
+    #[cfg(target_os = "linux")]
     pub(crate) lock_fd: OwnedFd,
     pub(crate) handovers: u32,
     pub(crate) wake: (Mutex<bool>, Condvar),
@@ -84,6 +100,7 @@ pub(crate) struct Daemon {
     pub(crate) test_active_watchers: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn fuse_config(account: u32) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
@@ -96,6 +113,7 @@ pub(crate) fn fuse_config(account: u32) -> Config {
     config
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn fuse_config_gemini(account: u32) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
@@ -110,16 +128,21 @@ pub(crate) fn fuse_config_gemini(account: u32) -> Config {
 
 pub fn run(paths: Paths) -> Result<()> {
     crate::home::validate(&paths.home)?;
+    #[cfg(target_os = "macos")]
+    setup::runtime(&paths)?;
+    #[cfg(target_os = "linux")]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&paths.runtime)?;
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&paths.runtime, fs::Permissions::from_mode(0o700))?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(paths.lock())?;
     if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
         return Ok(());
@@ -131,11 +154,14 @@ pub fn run(paths: Paths) -> Result<()> {
     let daemon = Arc::new(Daemon {
         shared: Arc::new(Shared::new(paths.real.clone())),
         paths,
+        #[cfg(target_os = "linux")]
         gate: Arc::new(RwLock::new(())),
         mounts: Mutex::new(HashMap::new()),
         setup_lock: Mutex::new(()),
         conns: Mutex::new(HashMap::new()),
+        #[cfg(target_os = "linux")]
         listener_fd: listener.as_raw_fd(),
+        #[cfg(target_os = "linux")]
         lock_fd: OwnedFd::from(lock),
         handovers: 0,
         wake: (Mutex::new(false), Condvar::new()),
@@ -156,6 +182,7 @@ pub fn run(paths: Paths) -> Result<()> {
     serve(daemon, listener)
 }
 
+#[cfg(target_os = "linux")]
 pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
     let (daemon, listener) = handover::resume(paths, state_fd)?;
     serve(daemon, listener)
@@ -164,7 +191,9 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
 fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
     let reaper = Arc::clone(&daemon);
     thread::spawn(move || reaper.reap_loop());
+    #[cfg(target_os = "linux")]
     let watcher = Arc::clone(&daemon);
+    #[cfg(target_os = "linux")]
     thread::spawn(move || handover::watch_exe(watcher));
     let poller = Arc::clone(&daemon);
     thread::spawn(move || usage::poll_loop(poller));
@@ -213,6 +242,37 @@ impl Daemon {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn prepare_and_mount_locked(&self, account: u32) -> Result<()> {
+        #[cfg(test)]
+        if self.test_skip_mount {
+            return Ok(());
+        }
+        self.flush_profiles();
+        setup::prepare(
+            &self.paths,
+            account,
+            self.shared.instance_count(account) == 0,
+        )?;
+        self.mounts
+            .lock()
+            .unwrap()
+            .insert(account, Mount { idle_since: None });
+        self.wake_reaper();
+        Ok(())
+    }
+
+    // The setup lock serializes merges into the host's files across accounts.
+    #[cfg(target_os = "macos")]
+    fn flush_profiles(&self) {
+        for account in self.mounts.lock().unwrap().keys() {
+            if let Err(e) = setup::flush(&self.paths, *account) {
+                log!("account {account}: could not merge profile: {e:#}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn prepare_and_mount_locked(&self, account: u32) -> Result<()> {
         #[cfg(test)]
         if self.test_skip_mount {
@@ -555,6 +615,8 @@ impl Daemon {
             log!("instance {id} exited before launch commit; released {released} reservation(s)");
         }
         log!("instance {id} exited");
+        #[cfg(target_os = "macos")]
+        self.wake_poller();
         self.wake_reaper();
     }
 
@@ -603,7 +665,7 @@ impl Daemon {
                 .into_iter()
                 .map(|a| AccountStatus {
                     account: a,
-                    mounted: mounts.contains_key(&a),
+                    mounted: cfg!(target_os = "linux") && mounts.contains_key(&a),
                     mountpoint: self.paths.account(a).mnt.display().to_string(),
                     instances: self.shared.instances(a),
                 })
@@ -611,6 +673,7 @@ impl Daemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn spawn_fuse(fs: AgyFs, mnt: &Path, config: &Config) -> Result<FuseMount> {
         let state = fs.state_handle();
         let session = Session::new(fs, mnt, config)
@@ -629,6 +692,7 @@ impl Daemon {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn mount_gemini(&self, account: u32) -> Result<FuseMount> {
         let ap = self.paths.account(account);
         let fs = AgyFs::new_gemini(
@@ -643,6 +707,7 @@ impl Daemon {
         Ok(mounted)
     }
 
+    #[cfg(target_os = "linux")]
     fn ensure_mount(&self, account: u32) -> Result<()> {
         let mut mounts = self.mounts.lock().unwrap();
         if let Some(m) = mounts.get_mut(&account) {
@@ -690,11 +755,17 @@ impl Daemon {
             self.wait_for_wake(wait);
             let now = Instant::now();
             let setup = self.setup_lock.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            self.flush_profiles();
             let mut mounts = self.mounts.lock().unwrap();
             let mut idle_mounts = Vec::new();
             wait = None;
             for (account, m) in mounts.iter_mut() {
                 if self.shared.instance_count(*account) > 0 {
+                    #[cfg(target_os = "macos")]
+                    {
+                        wait = Some(Duration::from_secs(1));
+                    }
                     m.idle_since = None;
                     continue;
                 }
@@ -711,6 +782,9 @@ impl Daemon {
                 .filter_map(|a| mounts.remove(&a).map(|m| (a, m)))
                 .collect();
             drop(mounts);
+            #[cfg(target_os = "macos")]
+            drop(detached);
+            #[cfg(target_os = "linux")]
             for (account, m) in detached {
                 self.unmount(account, m);
             }
@@ -736,6 +810,7 @@ impl Daemon {
     /// new mount at the same path cannot appear meanwhile. If leftover
     /// processes still use the filesystem, its session keeps serving them
     /// until they exit instead of blocking here.
+    #[cfg(target_os = "linux")]
     fn unmount(&self, account: u32, m: Mount) {
         let ap = self.paths.account(account);
         if let Some(gemini) = m.gemini {
@@ -744,6 +819,7 @@ impl Daemon {
         self.unmount_fuse(account, &ap.mnt, m.cli);
     }
 
+    #[cfg(target_os = "linux")]
     fn unmount_fuse(&self, account: u32, mnt: &Path, mut m: FuseMount) {
         {
             let _spawn = self.spawn_lock.read().unwrap();
@@ -774,7 +850,11 @@ impl Daemon {
     /// Exit now. Mounts are detached without waiting; exiting closes the FUSE
     /// connections, and stale mount points are cleared on the next mount.
     fn shutdown_locked(&self, _setup: std::sync::MutexGuard<'_, ()>, reason: &str) -> ! {
+        #[cfg(target_os = "macos")]
+        self.flush_profiles();
+        #[cfg(target_os = "linux")]
         let mounts = self.mounts.lock().unwrap();
+        #[cfg(target_os = "linux")]
         for (account, m) in mounts.iter() {
             let ap = self.paths.account(*account);
             if m.gemini.is_some() {
@@ -788,11 +868,21 @@ impl Daemon {
     }
 }
 
-fn same_user(s: &UnixStream) -> bool {
+#[cfg(target_os = "macos")]
+pub(crate) fn same_user(s: &UnixStream) -> bool {
+    let (mut uid, mut gid) = (0, 0);
+    // getpeereid writes the peer IDs for a connected Unix domain socket.
+    let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
+    rc == 0 && uid == rustix::process::getuid().as_raw()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn same_user(s: &UnixStream) -> bool {
     rustix::net::sockopt::socket_peercred(s).is_ok_and(|c| c.uid == rustix::process::getuid())
 }
 
 /// Wait until the kernel reports the FUSE connection behind `fd` as gone.
+#[cfg(target_os = "linux")]
 fn connection_ended(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, poll};
     let deadline = Instant::now() + timeout;
@@ -819,6 +909,7 @@ fn connection_ended(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> bool 
 }
 
 /// Escape a path the way /proc/self/mountinfo does.
+#[cfg(target_os = "linux")]
 fn mountinfo_escape(p: &Path) -> String {
     let mut out = String::new();
     for c in p.display().to_string().chars() {
@@ -833,6 +924,7 @@ fn mountinfo_escape(p: &Path) -> String {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn fusermount_unmount(mnt: &Path) {
     if let Err(e) = Command::new("fusermount3")
         .arg("-u")
@@ -844,6 +936,7 @@ fn fusermount_unmount(mnt: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn clear_stale_mount(mnt: &Path) {
     let mounted = fs::read_to_string("/proc/self/mountinfo")
         .map(|s| {

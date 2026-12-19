@@ -1,7 +1,12 @@
+#[cfg(test)]
+mod agyc_tests;
 mod alias;
 mod daemon;
+#[cfg(target_os = "linux")]
 mod fs;
+#[cfg(target_os = "linux")]
 mod handover;
+#[cfg(target_os = "linux")]
 mod helper;
 mod home;
 mod launcher;
@@ -12,11 +17,13 @@ mod plan;
 mod proto;
 mod reservation;
 mod select;
+#[cfg(target_os = "linux")]
+mod setup;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
 mod setup;
 mod shared;
 mod usage;
-#[cfg(test)]
-mod agyc_tests;
 
 use std::env;
 use std::ffi::OsString;
@@ -42,8 +49,15 @@ macro_rules! log {
     }};
 }
 
-const ABOUT: &str = "Run agy under several accounts at once, sharing everything but credentials.";
+const ABOUT: &str = "Run agy under several accounts at once with shared conversations.";
 
+#[cfg(target_os = "macos")]
+const LONG_ABOUT: &str = "Run agy with a private Gemini directory and file-based login per account.
+Share conversations and plugins, and merge settings, keybindings and history.
+Use agy-<N> to choose an account or agyc to select by plan and quota.
+Requires agy with --gemini_dir and AGY_CLI_FORCE_FILE_TOKEN_STORAGE support.";
+
+#[cfg(target_os = "linux")]
 const LONG_ABOUT: &str = "\
 Run the Antigravity CLI (agy) under several accounts at the same time.
 
@@ -108,12 +122,14 @@ Examples:
   agy-accounts link
   agy-accounts link --count 5 --dir ~/bin --json";
 
+#[cfg(target_os = "linux")]
 const INSTALL_HELPER_EXAMPLES: &str = "\
 Examples:
   agy-accounts install-helper
   agy-accounts install-helper --helper /path/to/agy-mount
   agy-accounts install-helper --json";
 
+#[cfg(target_os = "linux")]
 const UNINSTALL_HELPER_EXAMPLES: &str = "\
 Examples:
   agy-accounts uninstall-helper
@@ -130,9 +146,8 @@ struct Cli {
 enum Cmd {
     /// Run agy as the given account.
     #[command(
-        long_about = "Run agy as ACCOUNT inside its own mount namespace.\n\n\
-            Starts the daemon if needed, mounts the account's view of\n\
-            ~/.gemini/antigravity-cli and runs `agy --dangerously-skip-permissions`\n\
+        long_about = "Run agy as ACCOUNT.\n\n\
+            Starts the daemon if needed and runs `agy --dangerously-skip-permissions`\n\
             with the current directory (and its git root) trusted for the session.\n\
             Arguments after ACCOUNT are passed to agy unchanged.",
         after_help = RUN_EXAMPLES
@@ -145,9 +160,9 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         agy_args: Vec<OsString>,
     },
-    /// Show the daemon, mounted accounts and running instances.
+    /// Show the daemon, active accounts and running instances.
     #[command(
-        long_about = "Show the daemon, the accounts it has mounted and the agy\n\
+        long_about = "Show the daemon, the active accounts and the agy\n\
             instances running under each account.",
         after_help = STATUS_EXAMPLES
     )]
@@ -156,11 +171,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Unmount every account and stop the daemon.
+    /// Stop the daemon.
     #[command(
-        long_about = "Unmount every account and stop the daemon.\n\n\
+        long_about = "Stop the daemon.\n\n\
             Refuses while agy instances are running unless --force is given;\n\
-            forcing breaks file access for those instances.",
+            forcing interrupts shared state handling for those instances.",
         after_help = STOP_EXAMPLES
     )]
     Stop {
@@ -262,6 +277,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    #[cfg(target_os = "linux")]
     /// Install the privileged agy-mount helper for the current user.
     #[command(
         long_about = "Install the privileged `agy-mount` helper to\n\
@@ -278,6 +294,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    #[cfg(target_os = "linux")]
     /// Remove the privileged agy-mount helper for the current user.
     #[command(
         long_about = "Remove /usr/local/libexec/agy-mount-<UID> for the current user.\n\n\
@@ -292,9 +309,11 @@ enum Cmd {
     /// Run the daemon in the foreground (started automatically).
     #[command(hide = true)]
     Daemon {
+        #[cfg(target_os = "linux")]
         /// Resume from a handover state descriptor (internal).
         #[arg(long)]
         resume_fd: Option<i32>,
+        #[cfg(target_os = "linux")]
         /// Print the supported handover state version and exit (internal).
         #[arg(long)]
         handover_version: bool,
@@ -325,6 +344,7 @@ fn real_main() -> Result<i32> {
     let command = Cli::parse().command;
     // Helper management subcommands do not touch HOME; dispatch before
     // Paths::from_env() so scripts running with an empty HOME still work.
+    #[cfg(target_os = "linux")]
     match command {
         Cmd::InstallHelper { helper, json } => return install_helper_cmd(helper.as_deref(), json),
         Cmd::UninstallHelper { json } => return uninstall_helper_cmd(json),
@@ -336,6 +356,7 @@ fn real_main() -> Result<i32> {
         Cmd::Status { json } => status(&paths, json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
+        #[cfg(target_os = "linux")]
         Cmd::InstallHelper { .. } | Cmd::UninstallHelper { .. } => unreachable!(),
         Cmd::Alias {
             account,
@@ -351,6 +372,7 @@ fn real_main() -> Result<i32> {
         } => plan_cmd(&paths, account, plan, clear, json),
         Cmd::Select { model, json } => select_cmd(&paths, model, json),
         Cmd::Usage { json } => show_usage(&paths, json),
+        #[cfg(target_os = "linux")]
         Cmd::Daemon {
             handover_version: true,
             ..
@@ -358,6 +380,7 @@ fn real_main() -> Result<i32> {
             println!("{}", handover::STATE_VERSION);
             Ok(0)
         }
+        #[cfg(target_os = "linux")]
         Cmd::Daemon {
             resume_fd: Some(fd),
             ..
@@ -409,10 +432,13 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
         r.handovers
     );
     if r.accounts.is_empty() {
-        println!("no accounts mounted");
+        println!("no active accounts");
     }
     let aliases = alias::load_all(paths);
     for a in &r.accounts {
+        #[cfg(target_os = "macos")]
+        let state = "profile";
+        #[cfg(target_os = "linux")]
         let state = if a.mounted { "mounted" } else { "not mounted" };
         println!(
             "account {}: {state}, {} instance(s)",
@@ -647,6 +673,7 @@ fn select_cmd(paths: &Paths, model: Option<String>, as_json: bool) -> Result<i32
     Ok(if ok { 0 } else { 1 })
 }
 
+#[cfg(target_os = "linux")]
 fn install_helper_cmd(explicit: Option<&std::path::Path>, as_json: bool) -> Result<i32> {
     let report = helper::install_helper(explicit, as_json)?;
     if as_json {
@@ -664,6 +691,7 @@ fn install_helper_cmd(explicit: Option<&std::path::Path>, as_json: bool) -> Resu
     Ok(0)
 }
 
+#[cfg(target_os = "linux")]
 fn uninstall_helper_cmd(as_json: bool) -> Result<i32> {
     let report = helper::uninstall_helper()?;
     if as_json {

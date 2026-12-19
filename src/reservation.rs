@@ -20,6 +20,7 @@ pub struct Reservation {
     pub committed: bool,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ReservationBookSnap {
     #[serde(default)]
@@ -38,6 +39,7 @@ impl ReservationBook {
     /// Snapshot for live handover: omits transient uncommitted reservations
     /// that are not yet bound to any instance connection (their in-flight
     /// `Acquire` RPC ends on `exec`, so the client retries cleanly).
+    #[cfg(any(test, target_os = "linux"))]
     pub fn snapshot_for_handover(&self) -> ReservationBookSnap {
         ReservationBookSnap {
             next_id: self.next_id,
@@ -50,6 +52,7 @@ impl ReservationBook {
         }
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub fn restore(snap: ReservationBookSnap) -> Self {
         let max_id = snap.reservations.iter().map(|r| r.id).max().unwrap_or(0);
         Self {
