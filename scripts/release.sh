@@ -173,10 +173,15 @@ check_preconditions() {
 	branch="$(git symbolic-ref --quiet --short HEAD)" || die "HEAD is detached; check out $BRANCH"
 	[ "$branch" = "$BRANCH" ] || die "releases are cut from $BRANCH, current branch is $branch"
 	[ -z "$(git status --porcelain)" ] || die "the working tree has uncommitted or untracked changes"
-	git fetch --quiet "$REMOTE" "refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" ||
+	# --no-tags: a remote tag must not turn into a local one here, so the two
+	# tag checks below report where the tag really is.
+	git fetch --quiet --no-tags "$REMOTE" "refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" ||
 		die "cannot fetch $REMOTE/$BRANCH"
 	[ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/remotes/$REMOTE/$BRANCH")" ] ||
 		die "HEAD is not the same commit as $REMOTE/$BRANCH; pull or push first"
+	current="$(package_version Cargo.toml)"
+	[[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "cannot read the package version from Cargo.toml"
+	semver_gt "$version" "$current" || die "new version $version must be greater than the current $current"
 	if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
 		die "tag $tag already exists locally"
 	fi
@@ -184,9 +189,6 @@ check_preconditions() {
 	remote_tag="$(git ls-remote --tags "$REMOTE" "refs/tags/$tag")" || die "cannot list tags on $REMOTE"
 	[ -z "$remote_tag" ] ||
 		die "tag $tag already exists on $REMOTE; to finish that release run: scripts/release.sh --resume $version"
-	current="$(package_version Cargo.toml)"
-	[[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "cannot read the package version from Cargo.toml"
-	semver_gt "$version" "$current" || die "new version $version must be greater than the current $current"
 	base="$(git rev-parse HEAD)"
 	printf 'current version %s, new version %s\n' "$current" "$version" >&2
 }
