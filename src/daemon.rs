@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,12 +21,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fuser::{BackgroundSession, Config, InitFlags, MountOption, Session, Version};
+use jiff::Timestamp;
 
 use crate::fs::{AgyFs, State};
 use crate::handover;
 use crate::log;
 use crate::paths::Paths;
+use crate::plan::{self, PlanConfig};
 use crate::proto::{self, AccountStatus, Request, Response, StatusReport};
+use crate::select::{self, ModelGroup, ReservationBook, ResolvedModel};
 use crate::setup;
 use crate::shared::Shared;
 use crate::usage;
@@ -34,6 +37,7 @@ use crate::usage;
 const UNMOUNT_GRACE: Duration = Duration::from_secs(5);
 const EXIT_IDLE: Duration = Duration::from_secs(30);
 const UNMOUNT_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_REFRESH_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
 
 pub(crate) struct FuseMount {
     pub(crate) session: Option<BackgroundSession>,
@@ -48,6 +52,9 @@ pub(crate) struct Mount {
     pub(crate) gemini: Option<FuseMount>,
     pub(crate) idle_since: Option<Instant>,
 }
+
+#[cfg(test)]
+pub(crate) type TestPoller = Arc<dyn Fn(u32) -> Result<Vec<usage::Group>> + Send + Sync>;
 
 pub(crate) struct Daemon {
     pub(crate) paths: Paths,
@@ -64,6 +71,13 @@ pub(crate) struct Daemon {
     /// Read-held around every child spawn; write-held by a handover while
     /// descriptors have close-on-exec cleared.
     pub(crate) spawn_lock: RwLock<()>,
+    pub(crate) reservations: Mutex<ReservationBook>,
+    pub(crate) refresh: usage::RefreshCoordinator,
+    pub(crate) refresh_wait_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) test_poller: Option<TestPoller>,
+    #[cfg(test)]
+    pub(crate) test_skip_mount: bool,
 }
 
 pub(crate) fn fuse_config(account: u32) -> Config {
@@ -123,6 +137,13 @@ pub fn run(paths: Paths) -> Result<()> {
         wake: (Mutex::new(false), Condvar::new()),
         poll_wake: (Mutex::new(false), Condvar::new()),
         spawn_lock: RwLock::new(()),
+        reservations: Mutex::new(ReservationBook::default()),
+        refresh: usage::RefreshCoordinator::new(),
+        refresh_wait_timeout: DEFAULT_REFRESH_WAIT_TIMEOUT,
+        #[cfg(test)]
+        test_poller: None,
+        #[cfg(test)]
+        test_skip_mount: false,
     });
     serve(daemon, listener)
 }
@@ -157,7 +178,77 @@ fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
 }
 
 impl Daemon {
-    fn serve_conn(&self, stream: UnixStream) -> Result<()> {
+    pub(crate) fn run_usage_poll(&self, account: u32) -> Result<Vec<usage::Group>> {
+        #[cfg(test)]
+        if let Some(poller) = &self.test_poller {
+            return poller(account);
+        }
+        usage::run_usage(self, account)
+    }
+
+    fn refresh_if_needed(&self, cfg: &PlanConfig, group: ModelGroup) {
+        let now = Timestamp::now();
+        let stale = select::stale_accounts(&self.paths, cfg, group, now);
+        if stale.is_empty() {
+            return;
+        }
+        self.refresh.request_and_wait(
+            || self.wake_poller(),
+            &stale,
+            self.refresh_wait_timeout,
+        );
+    }
+
+    fn prepare_and_mount_locked(&self, account: u32) -> Result<()> {
+        #[cfg(test)]
+        if self.test_skip_mount {
+            return Ok(());
+        }
+        let ap = self.paths.account(account);
+        let (cli_active, gemini_active) = {
+            let mounts = self.mounts.lock().unwrap();
+            (
+                mounts.contains_key(&account),
+                mounts.get(&account).is_some_and(|m| m.gemini.is_some()),
+            )
+        };
+        setup::prepare(&self.paths, account, |mnt| {
+            if (mnt == ap.mnt && !cli_active) || (mnt == ap.gemini_mnt && !gemini_active) {
+                clear_stale_mount(mnt);
+            }
+        })?;
+        self.ensure_mount(account)
+    }
+
+    pub(crate) fn watch_instance_conn(&self, instance_id: u64, mut reader: BufReader<UnixStream>) {
+        loop {
+            match proto::recv::<_, Request>(&mut reader) {
+                Ok(Some(Request::CommitReservation { reservation_id })) => {
+                    self.reservations
+                        .lock()
+                        .unwrap()
+                        .commit_for_instance(instance_id, reservation_id);
+                }
+                Ok(Some(Request::ReleaseReservation { reservation_id })) => {
+                    self.reservations
+                        .lock()
+                        .unwrap()
+                        .release_for_instance(instance_id, reservation_id);
+                }
+                Ok(Some(other)) => {
+                    log!("instance {instance_id}: ignoring unexpected request {other:?}");
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    log!("instance {instance_id}: connection read error: {e:#}");
+                    break;
+                }
+            }
+        }
+        self.instance_gone(instance_id);
+    }
+
+    pub(crate) fn serve_conn(&self, stream: UnixStream) -> Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
         let Some(req) = proto::recv::<_, Request>(&mut reader)? else {
@@ -165,24 +256,17 @@ impl Daemon {
         };
         match req {
             Request::Register { account, pid, cwd } => {
+                if account == 0 {
+                    return proto::send(
+                        &mut writer,
+                        &Response::Error {
+                            message: "account number must be >= 1".to_string(),
+                        },
+                    );
+                }
                 let registered = {
                     let _g = self.setup_lock.lock().unwrap();
-                    let ap = self.paths.account(account);
-                    let (cli_active, gemini_active) = {
-                        let mounts = self.mounts.lock().unwrap();
-                        (
-                            mounts.contains_key(&account),
-                            mounts.get(&account).is_some_and(|m| m.gemini.is_some()),
-                        )
-                    };
-                    match setup::prepare(&self.paths, account, |mnt| {
-                        if (mnt == ap.mnt && !cli_active) || (mnt == ap.gemini_mnt && !gemini_active)
-                        {
-                            clear_stale_mount(mnt);
-                        }
-                    })
-                    .and_then(|()| self.ensure_mount(account))
-                    {
+                    match self.prepare_and_mount_locked(account) {
                         Err(e) => Err(e),
                         Ok(()) => {
                             let id = self.shared.register(account, pid, cwd.clone());
@@ -217,11 +301,163 @@ impl Daemon {
                 };
                 log!("account {account}: instance {id} started (pid {pid}, cwd {cwd})");
                 self.wake_poller();
-                let mut sink = Vec::new();
-                let _ = reader.read_to_end(&mut sink);
-                self.instance_gone(id);
+                self.watch_instance_conn(id, reader);
                 Ok(())
             }
+            Request::Select {
+                model,
+                model_source,
+                group,
+            } => {
+                if select::classify_model(&model).ok() != Some(group) {
+                    return proto::send(
+                        &mut writer,
+                        &Response::Error {
+                            message: format!("model {model:?} does not match group {group:?}"),
+                        },
+                    );
+                }
+                let cfg = match plan::load_config(&self.paths) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return proto::send(
+                            &mut writer,
+                            &Response::Error {
+                                message: format!("{e:#}"),
+                            },
+                        );
+                    }
+                };
+                self.refresh_if_needed(&cfg, group);
+                let resolved = ResolvedModel {
+                    model,
+                    source: model_source,
+                    group,
+                };
+                let report = {
+                    let book = self.reservations.lock().unwrap();
+                    let counts = self.shared.instance_counts();
+                    let candidates =
+                        select::collect_candidates(&self.paths, &cfg, group, &book, &counts);
+                    select::evaluate(&resolved, &candidates, Timestamp::now())
+                };
+                proto::send(&mut writer, &Response::Selection(Box::new(report)))
+            }
+            Request::Acquire {
+                model,
+                model_source,
+                group,
+                pid,
+                cwd,
+            } => {
+                if select::classify_model(&model).ok() != Some(group) {
+                    return proto::send(
+                        &mut writer,
+                        &Response::Error {
+                            message: format!("model {model:?} does not match group {group:?}"),
+                        },
+                    );
+                }
+                let cfg = match plan::load_config(&self.paths) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return proto::send(
+                            &mut writer,
+                            &Response::Error {
+                                message: format!("{e:#}"),
+                            },
+                        );
+                    }
+                };
+                self.refresh_if_needed(&cfg, group);
+                let resolved = ResolvedModel {
+                    model,
+                    source: model_source,
+                    group,
+                };
+                let (report, reserved) = {
+                    let mut book = self.reservations.lock().unwrap();
+                    let now = Timestamp::now();
+                    let counts = self.shared.instance_counts();
+                    let candidates =
+                        select::collect_candidates(&self.paths, &cfg, group, &book, &counts);
+                    let report = select::evaluate(&resolved, &candidates, now);
+                    let reserved = report.selected.as_ref().and_then(|sel| {
+                        let policy = cfg.get(&sel.plan)?;
+                        let res_id =
+                            book.reserve(sel.account, group, policy.task_5h, now.as_millisecond());
+                        Some((sel.account, res_id))
+                    });
+                    (report, reserved)
+                };
+                let Some((account, reservation_id)) = reserved else {
+                    return proto::send(&mut writer, &Response::AcquireFailed(Box::new(report)));
+                };
+                let registered = {
+                    let _g = self.setup_lock.lock().unwrap();
+                    match self.prepare_and_mount_locked(account) {
+                        Err(e) => {
+                            self.reservations.lock().unwrap().release(reservation_id);
+                            Err(e)
+                        }
+                        Ok(()) => {
+                            let id = self.shared.register(account, pid, cwd.clone());
+                            self.conns
+                                .lock()
+                                .unwrap()
+                                .insert(id, reader.get_ref().as_raw_fd());
+                            self.reservations
+                                .lock()
+                                .unwrap()
+                                .bind_instance(reservation_id, id);
+                            let mountpoint = self.paths.account(account).mnt.display().to_string();
+                            match proto::send(
+                                &mut writer,
+                                &Response::Acquired {
+                                    account,
+                                    reservation_id,
+                                    mountpoint,
+                                    report: Box::new(report),
+                                },
+                            ) {
+                                Ok(()) => Ok(id),
+                                Err(e) => {
+                                    self.conns.lock().unwrap().remove(&id);
+                                    self.shared.unregister(id);
+                                    self.reservations.lock().unwrap().release(reservation_id);
+                                    self.wake_reaper();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                };
+                let id = match registered {
+                    Ok(id) => id,
+                    Err(e) => {
+                        log!("account {account}: setup failed: {e:#}");
+                        return proto::send(
+                            &mut writer,
+                            &Response::Error {
+                                message: format!("{e:#}"),
+                            },
+                        );
+                    }
+                };
+                log!(
+                    "account {account}: instance {id} acquired (reservation {reservation_id}, pid {pid}, cwd {cwd})"
+                );
+                self.wake_poller();
+                self.watch_instance_conn(id, reader);
+                Ok(())
+            }
+            Request::CommitReservation { .. } | Request::ReleaseReservation { .. } => proto::send(
+                &mut writer,
+                &Response::Error {
+                    message: "reservation control requires an active acquire connection"
+                        .to_string(),
+                },
+            ),
             Request::Status => proto::send(&mut writer, &Response::Status(self.status())),
             Request::Stop { force } => {
                 // Serialize with registration and handover before answering.
@@ -246,6 +482,14 @@ impl Daemon {
     pub(crate) fn instance_gone(&self, id: u64) {
         self.conns.lock().unwrap().remove(&id);
         self.shared.unregister(id);
+        let released = self
+            .reservations
+            .lock()
+            .unwrap()
+            .release_uncommitted_for_instance(id);
+        if released > 0 {
+            log!("instance {id} exited before launch commit; released {released} reservation(s)");
+        }
         log!("instance {id} exited");
         self.wake_reaper();
     }
@@ -407,6 +651,7 @@ impl Daemon {
             }
             let busy = !self.mounts.lock().unwrap().is_empty()
                 || self.shared.total_instances() > 0
+                || !self.reservations.lock().unwrap().is_empty()
                 || !usage::accounts(&self.paths).is_empty();
             if busy {
                 empty_since = now;

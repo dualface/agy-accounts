@@ -1,23 +1,63 @@
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::select::{ModelGroup, SelectionReport};
+
+const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Register { account: u32, pid: u32, cwd: String },
+    Register {
+        account: u32,
+        pid: u32,
+        cwd: String,
+    },
+    Select {
+        model: String,
+        model_source: String,
+        group: ModelGroup,
+    },
+    Acquire {
+        model: String,
+        model_source: String,
+        group: ModelGroup,
+        pid: u32,
+        cwd: String,
+    },
+    CommitReservation {
+        reservation_id: u64,
+    },
+    ReleaseReservation {
+        reservation_id: u64,
+    },
     Status,
-    Stop { force: bool },
+    Stop {
+        force: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
-    Ready { mountpoint: String },
+    Ready {
+        mountpoint: String,
+    },
+    Selection(Box<SelectionReport>),
+    Acquired {
+        account: u32,
+        reservation_id: u64,
+        mountpoint: String,
+        report: Box<SelectionReport>,
+    },
+    AcquireFailed(Box<SelectionReport>),
     Status(StatusReport),
     Stopping,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,10 +95,17 @@ pub fn send<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
 }
 
 pub fn recv<R: BufRead, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option<T>> {
-    let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    let mut buf = Vec::new();
+    let n = r
+        .take((MAX_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
         return Ok(None);
     }
+    if buf.len() > MAX_LINE_BYTES {
+        bail!("message exceeds {MAX_LINE_BYTES} bytes");
+    }
+    let line = std::str::from_utf8(&buf).context("message is not valid UTF-8")?;
     serde_json::from_str(line.trim_end())
         .map(Some)
         .context("malformed message")

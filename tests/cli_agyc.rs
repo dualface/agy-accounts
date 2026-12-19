@@ -1,0 +1,131 @@
+use std::fs;
+use std::process::Command;
+
+use serde_json::Value;
+
+#[test]
+fn cli_link_plan_usage_and_help_in_temp_dir() {
+    let bin = env!("CARGO_BIN_EXE_agy-accounts");
+    let home = std::env::temp_dir().join(format!("agyc-cli-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+
+    // 1) link creates agy-1, agy-2, and agyc pointing to the same executable.
+    let link_dir = home.join("links");
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["link", "--count", "2", "--dir"])
+        .arg(&link_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "link failed: {:?}", out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["links"].as_array().unwrap().len(), 3);
+    let t1 = fs::read_link(link_dir.join("agy-1")).unwrap();
+    let t2 = fs::read_link(link_dir.join("agy-2")).unwrap();
+    let tc = fs::read_link(link_dir.join("agyc")).unwrap();
+    assert_eq!(t1, t2);
+    assert_eq!(t1, tc);
+
+    // 2) plan set / show / list / --clear / --json / unknown plan rejection.
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "1", "unknown-plan"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "1", "20x", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["account"], 1);
+    assert_eq!(v["plan"], "20x");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "20x");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1);
+
+    // 3) usage table shows PLAN column and usage --json includes plan (null when unset).
+    for n in [1u32, 2u32] {
+        let dir = home.join(format!(".agy-accounts/{n}"));
+        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::write(dir.join("store/antigravity-oauth-token-unified"), "tok").unwrap();
+        fs::write(
+            dir.join("usage.json"),
+            format!(
+                r#"{{"account":{n},"polled_at":"2026-12-19T10:00:00Z","ok":true,"last_success_at":"2026-12-19T10:00:00Z","groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.5}},{{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.8}}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("AGY_ACCOUNTS_NO_AUTOSTART", "1")
+        .args(["usage", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let accs = v["accounts"].as_array().unwrap();
+    assert_eq!(accs[0]["account"], 1);
+    assert_eq!(accs[0]["plan"], "20x");
+    assert_eq!(accs[1]["account"], 2);
+    assert!(accs[1]["plan"].is_null());
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("AGY_ACCOUNTS_NO_AUTOSTART", "1")
+        .arg("usage")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.lines().next().unwrap().contains("PLAN"));
+    assert!(text.contains("20x"));
+
+    // 4) plan --clear removes plan.
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "1", "--clear"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["plan", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["plan"].is_null());
+
+    // 5) CLI help reflects plan, select, and agyc.
+    let out = Command::new(bin).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("agyc"));
+    assert!(help.contains("plan"));
+    assert!(help.contains("select"));
+
+    fs::remove_dir_all(&home).unwrap();
+}

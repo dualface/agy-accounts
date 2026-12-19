@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -28,11 +28,15 @@ use rustix::fs::inotify;
 use rustix::io::FdFlags;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Daemon, FuseMount, Mount, fuse_config, fuse_config_gemini};
+use crate::daemon::{
+    DEFAULT_REFRESH_WAIT_TIMEOUT, Daemon, FuseMount, Mount, fuse_config, fuse_config_gemini,
+};
 use crate::fs::{AgyFs, Handle, Node, SharedHandle, State};
 use crate::log;
 use crate::paths::Paths;
+use crate::select::{ReservationBook, ReservationBookSnap};
 use crate::shared::{Owner, RegistrySnap, Shared, shared_kind};
+use crate::usage;
 
 pub const STATE_VERSION: u32 = 1;
 const SETTLE: Duration = Duration::from_secs(1);
@@ -51,6 +55,8 @@ struct Snapshot {
     gemini_mounts: Vec<MountSnap>,
     registry: RegistrySnap,
     conns: Vec<(u64, RawFd)>,
+    #[serde(default)]
+    reservations: ReservationBookSnap,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,6 +310,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
     }
     let conns: Vec<(u64, RawFd)> = conns_guard.iter().map(|(k, v)| (*k, *v)).collect();
     fds.extend(conns.iter().map(|c| c.1));
+    let reservations = d.reservations.lock().unwrap().snapshot();
     let snap = Snapshot {
         version: STATE_VERSION,
         handovers: d.handovers + 1,
@@ -313,6 +320,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
         gemini_mounts: gemini_snaps,
         registry: d.shared.snapshot(),
         conns,
+        reservations,
     };
 
     let memfd = rustix::fs::memfd_create("agy-accounts-handover", rustix::fs::MemfdFlags::empty())?;
@@ -519,15 +527,20 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         wake: (Mutex::new(false), std::sync::Condvar::new()),
         poll_wake: (Mutex::new(false), std::sync::Condvar::new()),
         spawn_lock: RwLock::new(()),
+        reservations: Mutex::new(ReservationBook::restore(snap.reservations)),
+        refresh: usage::RefreshCoordinator::new(),
+        refresh_wait_timeout: DEFAULT_REFRESH_WAIT_TIMEOUT,
+        #[cfg(test)]
+        test_poller: None,
+        #[cfg(test)]
+        test_skip_mount: false,
     });
     for (id, fd) in snap.conns {
         daemon.conns.lock().unwrap().insert(id, fd);
         let d = Arc::clone(&daemon);
         thread::spawn(move || {
-            let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
-            let mut sink = Vec::new();
-            let _ = stream.read_to_end(&mut sink);
-            d.instance_gone(id);
+            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            d.watch_instance_conn(id, BufReader::new(stream));
         });
     }
     log!(
@@ -615,5 +628,49 @@ mod tests {
             }
             Handle::File(_) => panic!("expected shared handle"),
         }
+    }
+
+    #[test]
+    fn snapshot_preserves_reservations_and_accepts_legacy_v1() {
+        let legacy_snap = r#"{
+            "version": 1,
+            "handovers": 2,
+            "listener_fd": 10,
+            "lock_fd": 11,
+            "mounts": [],
+            "registry": {"next_id": 1, "instances": [], "fallback": []},
+            "conns": []
+        }"#;
+        let parsed: Snapshot = serde_json::from_str(legacy_snap).unwrap();
+        assert_eq!(parsed.version, STATE_VERSION);
+        assert!(parsed.reservations.reservations.is_empty());
+
+        let mut book = ReservationBook::default();
+        let r1 = book.reserve(1, crate::model::ModelGroup::Gemini, 10.0, 100);
+        book.bind_instance(r1, 5);
+        book.commit_for_instance(5, r1);
+        let r2 = book.reserve(2, crate::model::ModelGroup::ThirdParty, 40.0, 200);
+        book.bind_instance(r2, 6);
+        let snap = Snapshot {
+            version: STATE_VERSION,
+            handovers: 3,
+            listener_fd: 10,
+            lock_fd: 11,
+            mounts: Vec::new(),
+            gemini_mounts: Vec::new(),
+            registry: RegistrySnap {
+                next_id: 6,
+                instances: Vec::new(),
+                fallback: Vec::new(),
+            },
+            conns: Vec::new(),
+            reservations: book.snapshot(),
+        };
+        let encoded = serde_json::to_vec(&snap).unwrap();
+        let decoded: Snapshot = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.reservations.next_id, 2);
+        assert_eq!(decoded.reservations.reservations.len(), 2);
+        assert!(decoded.reservations.reservations[0].committed);
+        assert!(!decoded.reservations.reservations[1].committed);
     }
 }

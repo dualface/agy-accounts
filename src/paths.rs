@@ -72,6 +72,10 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.root.join("daemon.log")
     }
+
+    pub fn config(&self) -> PathBuf {
+        self.root.join("config.json")
+    }
 }
 
 fn fnv1a(bytes: &[u8]) -> u32 {
