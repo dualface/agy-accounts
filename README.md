@@ -87,7 +87,7 @@ agy-accounts link --count 5     # 建立 agy-1 .. agy-5 与 agyc
 在源码目录运行以下命令，对比当前检出的提交、已安装的命令和正在运行的后台服务。
 
 ```console
-$ git log -1 --format='%cs %h'
+$ git log -1 --format='%cs %H' | cut -c1-18
 2026-12-14 9b88e80
 $ agy-accounts --version
 agy-accounts 0.1.0 (2026-12-14 9b88e80)

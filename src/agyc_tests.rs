@@ -830,6 +830,23 @@ fn production_handover_preserves_reservations_and_resumed_conn_controls() {
 }
 
 #[test]
+fn status_reports_the_daemons_build_version() {
+    let td = TestDaemon::start(
+        temp_paths("status-version"),
+        None,
+        ReservationBookSnap::default(),
+        Duration::from_secs(2),
+    );
+    let Some(Response::Status(report)) = crate::request(&td.paths, &Request::Status).unwrap()
+    else {
+        panic!("expected a status report");
+    };
+    assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(report.display_version.as_deref(), Some(env!("AGY_VERSION")));
+    fs::remove_dir_all(&td.paths.home).unwrap();
+}
+
+#[test]
 fn ipc_rejects_mismatched_model_group_and_unscoped_reservation_control() {
     let paths = temp_paths("ipc-validate");
     let td = TestDaemon::start(
