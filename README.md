@@ -8,7 +8,7 @@
 
 多个账号的额度各自独立。一个账号用完了，换另一个账号接着干，不必退出登录再重新登录。
 
-`agy-accounts` 让每个账号只保留自己的登录凭据，其余内容全部共享：对话、设置、插件、历史记录、缓存。在 `agy-1` 里开始的对话，可以在 `agy-2` 里用 `-c` 接着继续。
+`agy-accounts` 为每个账号单独保存登录凭据，并共享对话、设置、插件和历史记录。支持 Linux 和 macOS（实验性）。在 `agy-1` 里开始的对话，可以在 `agy-2` 里用 `-c` 接着继续。
 
 ```bash
 agy-1                     # 以账号 1 运行 agy
@@ -42,23 +42,46 @@ home (agy-2)  5x    Gemini Models          weekly         0%  12-13 09:15 (in 22
 ...
 ```
 
-先看哪个账号还有额度，再用对应的 `agy-N` 手动启动，或配置订阅后直接用 `agyc` 自动选号启动。账号之间随时切换，对话和设置始终是同一份。
+先看哪个账号还有额度，再用对应的 `agy-N` 手动启动，或配置订阅后直接用 `agyc` 自动选号启动。切换账号时可以继续原来的工作。
 
 ---
 
 ## 核心特性
 
 - **多账号同时运行**：`agy-1`、`agy-2`、`agy-3` 可以同时开着，互不影响。
-- **只隔离凭据**：对话、设置、插件、历史记录全部共享，换账号不用重新配置。
+- **共享工作内容**：对话和插件目录共享，设置和历史记录由后台合并。
 - **自动选号启动**：`agyc` 根据目标模型组、订阅阈值、并发预留和周重置时间自动挑选账号启动，同时保留 `agy-N` 手动选择。
 - **额度一览**：`agy-accounts usage` 列出每个账号的订阅类型及各模型组、各时间窗口的剩余比例和重置时间。
 - **账号别名**：用 `agy-accounts alias` 给账号起名，额度表里一眼认出是哪个账号。
-- **随时升级**：更新 `agy-accounts` 后，正在运行的 `agy` 不用重启。
-- **用法和 `agy` 一样**：所有参数原样传给 `agy`。
+- **Linux 热升级**：更新 `agy-accounts` 后，正在运行的 `agy` 不用重启。
+- **参数透传**：macOS 保留账号目录参数，其余参数原样传给 `agy`。
 
 ---
 
 ## 安装
+
+### macOS（实验性）
+
+先安装 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/) 和 Rust 稳定版。在源码目录运行以下命令。无需 FUSE、`sudo` 或 `install-helper`。
+
+```bash
+make install
+export PATH="$HOME/.local/bin:$PATH"
+agy-1 login
+agy-2 login
+agy-1 login --status
+agy-2 login --status
+```
+
+发布包含 macOS 的版本后，Apple Silicon 和 Intel 用户也可以用 `brew install dualface/tap/agy-accounts` 安装。
+
+- **登录与兼容性**。以 agy 1.6.1 为验证基线。启动器为每个账号指定 `--gemini_dir ~/.agy-accounts/<N>/gemini`，设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，保留调用者的 `HOME`。凭据以文件形式保存在当前用户的私有目录中。同一系统用户仍能访问其他账号的文件。请勿分享或同步整个 `~/.agy-accounts` 目录。
+- **检查账号**。这些 agy 接口没有公开兼容性保证。每次启动都会用空目录执行 `login --status`，未明确报告未登录就会停止。检查无法证明系统的 `credential-user-scope` 完全隔离。真实双账号并发扣费、退出登录对桌面端的影响和跨账号续聊尚未验证。首次使用及升级 agy 后请核对两个账号身份和额度，发现异常立即停止使用。启动器设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，可通过原版 `agy update` 更新。
+- **共享范围**。对话、brain、插件、技能、缓存等目录通过软链接共享。凭据、实例状态、agy Server 目录和未列入共享清单的文件按账号保存。请勿自行传入 `--gemini_dir` 或 `--app_data_dir`。遇到同名目录冲突时启动器会保留原文件并报错。
+- **设置同步**。后台定期和退出时将各账号的 `settings.json`、`keybindings.json`、`history.jsonl` 合并到 `~/.gemini/antigravity-cli`。同一账号的实例共用一份本地副本。该账号没有运行实例时，下次启动会先恢复未同步的修改，再读取共享版本。已运行的其他账号不会实时加载新配置。
+- **更新后台**。macOS 使用普通用户进程，`status --json` 的 `mounted` 为 `false`，`mountpoint` 指向账号目录。升级前等会话结束并运行 `agy-accounts stop`，下次启动会使用新版后台。
+
+### Linux
 
 需要 Linux 5.6 或更新版本、`fusermount3` 和本机安装的 `agy`。安装挂载辅助程序需要 `sudo`、`setfacl` 和 `setcap`，Ubuntu 对应的软件包有 `fuse3`、`acl` 和 `libcap2-bin`。请用日常账号运行安装命令。
 
@@ -71,7 +94,7 @@ agy-accounts install-helper
 
 Homebrew 会安装 `agy-accounts`、`libexec/agy-mount` 以及默认链接 `agy-1`、`agy-2`、`agy-3` 和 `agyc`。因为 Homebrew 安装过程不执行 `sudo`，安装后需运行一次 `agy-accounts install-helper` 完成挂载辅助程序的权限配置；通过 `brew upgrade agy-accounts` 升级后，如需同步更新挂载辅助程序，请再次运行 `agy-accounts install-helper`。卸载前可用 `agy-accounts uninstall-helper` 移除本用户的挂载辅助程序。
 
-### 从源码安装
+### 从源码安装（Linux）
 
 从源码构建安装（需 Rust）：
 
@@ -227,8 +250,8 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |
 | `agy-accounts stop [--force] [--json]`               | 停止后台服务；有 agy 在运行时需要加 `--force`                |
 | `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令，默认 3 个，默认 `~/.local/bin` |
-| `agy-accounts install-helper [--helper PATH] [--json]` | 安装或更新本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
-| `agy-accounts uninstall-helper [--json]`             | 移除本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
+| `agy-accounts install-helper [--helper PATH] [--json]` | 仅 Linux，安装或更新本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
+| `agy-accounts uninstall-helper [--json]`             | 仅 Linux，移除本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
 
 后台服务会在运行 `agy-N` 或 `agy-accounts usage` 时自动启动，通常不需要手动管理。`agy` 不在 `PATH` 里时，用环境变量 `AGY_BIN` 指定它的路径。
 
@@ -248,7 +271,7 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 cargo test
 cargo clippy --all-targets
 
-# 已安装辅助程序、守护进程运行中、有两个现存账号且已安装 bwrap 时，验证并发挂载、嵌套沙箱与信号处理
+# Linux 已安装辅助程序、守护进程运行中、有两个现存账号且已安装 bwrap 时，验证并发挂载、嵌套沙箱与信号处理
 make build
 agy-1 --help
 tests/mount.py 1 2

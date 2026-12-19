@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_SLUG=dualface/agy-accounts
 TAP_SLUG=dualface/homebrew-tap
-TAP_TARGETS=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu)
+TAP_TARGETS=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin)
 WAIT_TIMEOUT=1200
 WAIT_INTERVAL=15
 
@@ -134,12 +134,16 @@ sha_for() {
 	printf '%s' "$sha"
 }
 
+sha_aarch64_apple_darwin=
+sha_x86_64_apple_darwin=
 sha_aarch64_unknown_linux_gnu=
 sha_x86_64_unknown_linux_gnu=
 for target in "${TAP_TARGETS[@]}"; do
 	name="agy-accounts-${target}.tar.gz"
 	sha="$(sha_for "$name")"
 	case "$target" in
+	aarch64-apple-darwin) sha_aarch64_apple_darwin="$sha" ;;
+	x86_64-apple-darwin) sha_x86_64_apple_darwin="$sha" ;;
 	aarch64-unknown-linux-gnu) sha_aarch64_unknown_linux_gnu="$sha" ;;
 	x86_64-unknown-linux-gnu) sha_x86_64_unknown_linux_gnu="$sha" ;;
 	esac
@@ -158,7 +162,16 @@ class AgyAccounts < Formula
   version "${bare_version}"
   license "MIT"
 
-  depends_on :linux
+  on_macos do
+    on_arm do
+      url "$(asset_url aarch64-apple-darwin)"
+      sha256 "${sha_aarch64_apple_darwin}"
+    end
+    on_intel do
+      url "$(asset_url x86_64-apple-darwin)"
+      sha256 "${sha_x86_64_apple_darwin}"
+    end
+  end
 
   on_linux do
     on_arm do
@@ -173,7 +186,7 @@ class AgyAccounts < Formula
 
   def install
     bin.install "agy-accounts"
-    libexec.install "agy-mount"
+    libexec.install "agy-mount" if OS.linux?
     bin.install_symlink "agy-accounts" => "agy-1"
     bin.install_symlink "agy-accounts" => "agy-2"
     bin.install_symlink "agy-accounts" => "agy-3"
@@ -181,6 +194,14 @@ class AgyAccounts < Formula
   end
 
   def caveats
+    if OS.mac?
+      return <<~EOS
+        Install Antigravity CLI (agy) separately. Sign in once per account with
+        agy-1 login and agy-2 login. macOS profile support is experimental.
+        After upgrading, stop the daemon when sessions finish with agy-accounts stop.
+      EOS
+    end
+
     <<~EOS
       agy-accounts requires Linux 5.6+, fusermount3 (fuse3), acl (setfacl),
       libcap2-bin (setcap), and a local agy installation.

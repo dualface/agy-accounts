@@ -22,6 +22,12 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: agy-accounts-aarch64-unknown-linux-gnu.tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: agy-accounts-aarch64-apple-darwin.tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: agy-accounts-x86_64-apple-darwin.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,14 +55,20 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Build
-        run: cargo build --release --locked --bins
+        run: |
+          set -euo pipefail
+          test "$(rustc -vV | awk '/^host:/ {print $2}')" = "${{ matrix.target }}"
+          make build
       - name: Package
         run: |
           set -euo pipefail
           archive="${{ matrix.archive }}"
           staging="${archive%.tar.gz}"
           mkdir -p "$staging"
-          cp target/release/agy-accounts target/release/agy-mount LICENSE README.md "$staging/"
+          cp target/release/agy-accounts LICENSE README.md "$staging/"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cp target/release/agy-mount "$staging/"
+          fi
           tar -czf "$archive" "$staging"
       - uses: actions/upload-artifact@v4
         with:

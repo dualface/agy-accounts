@@ -1,12 +1,18 @@
 PREFIX ?= $(HOME)/.local
 ACCOUNTS ?= 3
+OS := $(shell uname -s)
 MOUNT_HELPER := /usr/local/libexec/agy-mount-$(shell id -u)
 
 .PHONY: build install install-helper uninstall-helper
 
 build:
+ifeq ($(OS),Darwin)
+	cargo build --release --locked --bin agy-accounts
+else
 	cargo build --release --locked
+endif
 
+ifeq ($(OS),Linux)
 install-helper:
 	@set -eu; test "$$(id -u)" != 0; \
 	stage=$$(mktemp -d); \
@@ -23,7 +29,14 @@ install-helper:
 uninstall-helper:
 	sudo rm -f "$(MOUNT_HELPER)"
 
+else
+install-helper uninstall-helper:
+	@echo "The mount helper is only available on Linux." >&2; exit 1
+endif
+
 install:
-	cargo install --path . --bin agy-accounts --locked --force --root $(PREFIX)
-	$(PREFIX)/bin/agy-accounts link --count $(ACCOUNTS) --dir $(PREFIX)/bin
+	cargo install --path . --bin agy-accounts --locked --force --root "$(PREFIX)"
+	"$(PREFIX)/bin/agy-accounts" link --count $(ACCOUNTS) --dir "$(PREFIX)/bin"
+ifeq ($(OS),Linux)
 	$(MAKE) install-helper
+endif
