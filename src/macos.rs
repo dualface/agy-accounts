@@ -89,6 +89,47 @@ fn link_shared(real: &Path, link: &Path) -> Result<()> {
     }
 }
 
+// Standalone agy migrates the host directory without changing old profile
+// links. Retarget only a known link, never move or merge user directories.
+fn migrate_config_link(local: &Path, legacy: &Path, shared: &Path, target: &Path) -> Result<()> {
+    match fs::symlink_metadata(legacy) {
+        Ok(meta) if meta.is_symlink() => ensure!(
+            fs::read_link(legacy)? == shared,
+            "unexpected legacy config link: {}",
+            legacy.display()
+        ),
+        Ok(_) => {
+            directory(legacy, false)?;
+            ensure!(
+                fs::read_dir(legacy)?.next().transpose()?.is_none(),
+                "conflicting config directories: {} and {}. Resolve their contents before retrying",
+                legacy.display(),
+                shared.display()
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    // Stage in the same private directory so a failure leaves the old link
+    // intact. The daemon serializes profile preparation under setup_lock.
+    let staged = local.with_extension(format!("agy-migrate-{}", std::process::id()));
+    symlink(target, &staged)?;
+    let replace = || -> Result<()> {
+        ensure!(
+            fs::read_link(local)? == legacy,
+            "profile link changed during migration: {}",
+            local.display()
+        );
+        fs::rename(&staged, local)?;
+        Ok(())
+    };
+    if let Err(e) = replace() {
+        fs::remove_file(&staged)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 // agy 1.6.1 moves these entries to gemini/config and replaces the old
 // paths with links. Use that layout from the start on a fresh installation.
 // Older installations may still have content at the original CLI path.
@@ -96,6 +137,8 @@ fn link_config_dir(paths: &Paths, ap: &crate::paths::AccountPaths, name: &str) -
     let legacy = paths.real.join(name);
     let shared = paths.real_gemini.join("config").join(name);
     let local = ap.store.join(name);
+    let target = ap.gemini.join("config").join(name);
+    let old_link = fs::read_link(&local).as_deref().ok() == Some(&legacy);
     if shared.is_symlink() {
         // If agy moved our old link into config, only accept its exact target.
         ensure!(
@@ -104,7 +147,7 @@ fn link_config_dir(paths: &Paths, ap: &crate::paths::AccountPaths, name: &str) -
             shared.display()
         );
         directory(&legacy, false)?;
-        if fs::read_link(&local).as_deref().ok() == Some(&legacy) {
+        if old_link {
             return Ok(());
         }
     } else if !shared.try_exists()? && legacy.is_dir() && !legacy.is_symlink() {
@@ -112,8 +155,11 @@ fn link_config_dir(paths: &Paths, ap: &crate::paths::AccountPaths, name: &str) -
         return link_shared(&legacy, &local);
     } else {
         directory(&shared, false)?;
+        if old_link {
+            return migrate_config_link(&local, &legacy, &shared, &target);
+        }
     }
-    link_shared(&ap.gemini.join("config").join(name), &local)
+    link_shared(&target, &local)
 }
 
 pub fn prepare(paths: &Paths, n: u32, idle: bool) -> Result<()> {

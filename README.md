@@ -79,7 +79,7 @@ agy-2 login --status
 
 - **登录与兼容性**。以 agy 1.6.1 为验证基线。启动器为每个账号指定 `--gemini_dir ~/.agy-accounts/<N>/gemini`，设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，保留调用者的 `HOME`。凭据以文件形式保存在当前用户的私有目录中。同一系统用户仍能访问其他账号的文件。请勿分享或同步整个 `~/.agy-accounts` 目录。
 - **检查账号**。这些 agy 接口没有公开兼容性保证。每次启动都会用空目录执行 `login --status`，未明确报告未登录就会停止。检查无法证明系统的 `credential-user-scope` 完全隔离。真实双账号并发扣费、退出登录对桌面端的影响和跨账号续聊尚未验证。首次使用及升级 agy 后请核对两个账号身份和额度，发现异常立即停止使用。启动器设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，可通过原版 `agy update` 更新。
-- **共享范围**。对话、brain 和缓存等目录通过软链接共享。插件、技能、智能体和工作流沿用 agy 的目录布局，新安装使用 `~/.gemini/config`，已有旧目录时兼容 agy 的迁移。凭据、实例状态、agy Server 目录和未列入共享清单的文件按账号保存。请勿自行传入 `--gemini_dir` 或 `--app_data_dir`。遇到同名目录冲突时启动器会保留原文件并报错。
+- **共享范围**。对话、brain 和缓存等目录通过软链接共享。插件、技能、智能体和工作流沿用 agy 的目录布局，新安装使用 `~/.gemini/config`，已有旧目录时兼容 agy 的迁移。原版 agy 迁移后，启动器会更新指向旧目录的账号链接。若新目录已存在且旧目录仍有独立内容，会保留两处数据并报告冲突，请先备份并核对内容。凭据、实例状态、agy Server 目录和未列入共享清单的文件按账号保存。请勿自行传入 `--gemini_dir` 或 `--app_data_dir`。遇到同名目录冲突时启动器会保留原文件并报错。
 - **设置同步**。后台定期和退出时将各账号的 `settings.json`、`keybindings.json`、`history.jsonl` 合并到 `~/.gemini/antigravity-cli`。同一账号的实例共用一份本地副本。该账号没有运行实例时，下次启动会先恢复未同步的修改，再读取共享版本。已运行的其他账号不会实时加载新配置。
 - **更新后台**。macOS 使用普通用户进程，`status --json` 的 `mounted` 为 `false`，`mountpoint` 指向账号目录。升级前等会话结束并运行 `agy-accounts stop`，下次启动会使用新版后台。
 

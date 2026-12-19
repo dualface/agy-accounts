@@ -182,6 +182,72 @@ fn config_links_survive_agy_migration_and_repeated_launches() {
 }
 
 #[test]
+fn existing_profiles_follow_config_migrated_by_standalone_agy() {
+    let f = Fixture::new("standalone");
+    let legacy = f.0.join(".gemini/antigravity-cli");
+    let shared = f.0.join(".gemini/config");
+    let names = ["plugins", "agents", "skills", "workflows"];
+    for name in names {
+        fs::create_dir_all(legacy.join(name)).unwrap();
+    }
+    f.ok(&["run", "1", "--", "-p", "old"]);
+    // Standalone agy moves the host directory, leaving the profile untouched.
+    fs::rename(legacy.join("plugins"), shared.join("plugins")).unwrap();
+    symlink(shared.join("plugins"), legacy.join("plugins")).unwrap();
+    // Other accounts can have old links to empty or already removed directories.
+    for name in ["agents", "skills", "workflows"] {
+        fs::create_dir(shared.join(name)).unwrap();
+    }
+    fs::remove_dir(legacy.join("skills")).unwrap();
+    for name in names {
+        fs::write(shared.join(name).join("keep"), name).unwrap();
+    }
+    for n in [1, 2, 1] {
+        f.ok(&["run", &n.to_string(), "--", "-p", "new"]);
+        for name in names {
+            let local = f.store(n).join(name);
+            assert_eq!(fs::canonicalize(&local).unwrap(), shared.join(name));
+            assert_eq!(fs::read_to_string(local.join("keep")).unwrap(), name);
+        }
+    }
+    assert_eq!(
+        fs::read_link(legacy.join("plugins")).unwrap(),
+        shared.join("plugins")
+    );
+    assert!(legacy.join("agents").is_dir());
+    assert!(!legacy.join("skills").exists());
+}
+
+#[test]
+fn config_migration_preserves_conflicting_content_and_unexpected_links() {
+    let f = Fixture::new("conflict");
+    let legacy = f.0.join(".gemini/antigravity-cli/plugins");
+    let shared = f.0.join(".gemini/config/plugins");
+    let local = f.store(1).join("plugins");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("keep"), "old").unwrap();
+    f.ok(&["run", "1", "--", "-p", "init"]);
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("keep"), "new").unwrap();
+    let launch = || f.entry("agy-1").args(["-p", "reject"]).output().unwrap();
+    let out = launch();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting config directories"));
+    assert_eq!(fs::read_link(&local).unwrap(), legacy);
+    assert_eq!(fs::read(legacy.join("keep")).unwrap(), b"old");
+    assert_eq!(fs::read(shared.join("keep")).unwrap(), b"new");
+
+    fs::rename(&legacy, f.0.join("backup")).unwrap();
+    symlink(f.store(1).join("daemon"), &legacy).unwrap();
+    assert!(!launch().status.success());
+    assert_eq!(fs::read_link(&local).unwrap(), legacy);
+    fs::remove_file(&local).unwrap();
+    symlink(f.store(1).join("daemon"), &local).unwrap();
+    assert!(!launch().status.success());
+    assert_eq!(fs::read_link(&local).unwrap(), f.store(1).join("daemon"));
+}
+
+#[test]
 fn agyc_starts_daemon_polls_profile_and_preserves_stdout() {
     let f = Fixture::new("auto");
     fs::create_dir_all(f.store(2)).unwrap();
