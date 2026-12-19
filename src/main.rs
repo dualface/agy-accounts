@@ -314,20 +314,29 @@ fn main() -> ExitCode {
 fn real_main() -> Result<i32> {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    let paths = Paths::from_env()?;
     if launcher::is_auto_argv0(&argv0) {
+        let paths = Paths::from_env()?;
         return launcher::run_auto(&paths, args.collect());
     }
     if let Some(account) = launcher::account_from_argv0(&argv0) {
+        let paths = Paths::from_env()?;
         return launcher::run(&paths, account, args.collect());
     }
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    // Helper management subcommands do not touch HOME; dispatch before
+    // Paths::from_env() so scripts running with an empty HOME still work.
+    match command {
+        Cmd::InstallHelper { helper, json } => return install_helper_cmd(helper.as_deref(), json),
+        Cmd::UninstallHelper { json } => return uninstall_helper_cmd(json),
+        _ => {}
+    }
+    let paths = Paths::from_env()?;
+    match command {
         Cmd::Run { account, agy_args } => launcher::run(&paths, account, agy_args),
         Cmd::Status { json } => status(&paths, json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
-        Cmd::InstallHelper { helper, json } => install_helper_cmd(helper.as_deref(), json),
-        Cmd::UninstallHelper { json } => uninstall_helper_cmd(json),
+        Cmd::InstallHelper { .. } | Cmd::UninstallHelper { .. } => unreachable!(),
         Cmd::Alias {
             account,
             name,
@@ -639,11 +648,11 @@ fn select_cmd(paths: &Paths, model: Option<String>, as_json: bool) -> Result<i32
 }
 
 fn install_helper_cmd(explicit: Option<&std::path::Path>, as_json: bool) -> Result<i32> {
-    let report = helper::install_helper(explicit)?;
+    let report = helper::install_helper(explicit, as_json)?;
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&helper::format_install_json(&report))?
+            serde_json::to_string_pretty(&helper::format_install_json(&report)?)?
         );
     } else {
         println!(
@@ -660,7 +669,7 @@ fn uninstall_helper_cmd(as_json: bool) -> Result<i32> {
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&helper::format_uninstall_json(&report))?
+            serde_json::to_string_pretty(&helper::format_uninstall_json(&report)?)?
         );
     } else if report.removed {
         println!("removed {}", report.target.display());

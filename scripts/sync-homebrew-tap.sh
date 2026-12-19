@@ -217,7 +217,29 @@ fi
 step "updating $TAP_SLUG"
 gh repo clone "$TAP_SLUG" "$workdir/tap" -- --depth 1 --quiet
 mkdir -p "$workdir/tap/Formula"
-printf '%s\n' "$formula" >"$workdir/tap/Formula/agy-accounts.rb"
+formula_path="$workdir/tap/Formula/agy-accounts.rb"
+
+semver_lt() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		split(a, av, "."); split(b, bv, ".");
+		for (i = 1; i <= 3; i++) {
+			if ((av[i] + 0) < (bv[i] + 0)) exit 0;
+			if ((av[i] + 0) > (bv[i] + 0)) exit 1;
+		}
+		exit 1;
+	}'
+}
+
+if [ -f "$formula_path" ]; then
+	existing_version="$(awk -F'"' '/^[[:space:]]*version[[:space:]]+"[0-9]+\.[0-9]+\.[0-9]+"/ { print $2; exit }' "$formula_path")"
+	if [[ "$existing_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] &&
+		semver_lt "$bare_version" "$existing_version"; then
+		printf 'tap already has newer version %s (requested %s); skipping downgrade\n' "$existing_version" "$bare_version" >&2
+		exit 0
+	fi
+fi
+
+printf '%s\n' "$formula" >"$formula_path"
 
 if git -C "$workdir/tap" diff --quiet -- Formula/agy-accounts.rb &&
 	[ -z "$(git -C "$workdir/tap" status --porcelain -- Formula/agy-accounts.rb)" ]; then

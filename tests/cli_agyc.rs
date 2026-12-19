@@ -135,3 +135,19 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
 
     fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn helper_subcommands_dispatch_without_home_env() {
+    let bin = env!("CARGO_BIN_EXE_agy-accounts");
+    let out = Command::new(bin)
+        .env_remove("HOME")
+        .args(["install-helper", "--helper", "/nonexistent/agy-mount-missing"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("mount helper not found"),
+        "expected helper lookup error without HOME, got: {stderr}"
+    );
+}
