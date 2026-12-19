@@ -153,6 +153,17 @@ impl TestDaemon {
         res_snap: ReservationBookSnap,
         refresh_timeout: Duration,
     ) -> Self {
+        let (td, listener) = Self::prepare(paths, poller, res_snap, refresh_timeout);
+        Self::spawn_loops(Arc::clone(&td.daemon), listener);
+        td
+    }
+
+    fn prepare(
+        paths: Paths,
+        poller: Option<TestPoller>,
+        res_snap: ReservationBookSnap,
+        refresh_timeout: Duration,
+    ) -> (Self, UnixListener) {
         let sock = paths.socket();
         let _ = fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
@@ -179,8 +190,7 @@ impl TestDaemon {
             test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
             test_active_watchers: std::sync::atomic::AtomicUsize::new(0),
         });
-        Self::spawn_loops(Arc::clone(&daemon), listener);
-        Self { daemon, paths }
+        (Self { daemon, paths }, listener)
     }
 
     fn spawn_loops(daemon: Arc<Daemon>, listener: UnixListener) {

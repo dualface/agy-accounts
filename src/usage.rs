@@ -467,6 +467,14 @@ fn publish_for_login(
     Ok(snapshot)
 }
 
+#[cfg(test)]
+pub(crate) fn poll_pending_batch(d: &Daemon) {
+    d.wait_poll_wake(Duration::from_secs(5));
+    while let Some(account) = d.refresh.pop_pending() {
+        poll_one(d, account);
+    }
+}
+
 fn poll_one(d: &Daemon, account: u32) {
     // Darwin cannot reattach a child poll after exec. Finish publishing
     // the result (including reservation coverage) before handing over.
