@@ -189,6 +189,15 @@ impl Shared {
             .count()
     }
 
+    pub fn instance_counts(&self) -> HashMap<u32, usize> {
+        let reg = self.registry.lock().unwrap();
+        let mut counts = HashMap::new();
+        for inst in reg.instances.values() {
+            *counts.entry(inst.account).or_insert(0) += 1;
+        }
+        counts
+    }
+
     pub fn total_instances(&self) -> usize {
         self.registry.lock().unwrap().instances.len()
     }

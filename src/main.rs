@@ -5,11 +5,17 @@ mod handover;
 mod home;
 mod launcher;
 mod merge;
+mod model;
 mod paths;
+mod plan;
 mod proto;
+mod reservation;
+mod select;
 mod setup;
 mod shared;
 mod usage;
+#[cfg(test)]
+mod agyc_tests;
 
 use std::env;
 use std::ffi::OsString;
@@ -51,8 +57,9 @@ copy and every write is merged back: only the keys the writing instance
 changed are applied, so concurrent instances never overwrite each other with
 stale settings.
 
-Invoke through a symlink named agy-<N> (see `agy-accounts link`) to run as
-account N; all arguments are passed to agy unchanged.";
+Invoke through a symlink named agy-<N> to run as account N, or agyc to
+automatically choose an eligible account by subscription plan and quota
+(see `agy-accounts link`); all arguments are passed to agy unchanged.";
 
 const RUN_EXAMPLES: &str = "\
 Examples:
@@ -81,6 +88,19 @@ Examples:
   agy-accounts alias 1            # print the alias of account 1
   agy-accounts alias 1 --clear
   agy-accounts alias --json       # list all aliases";
+
+const PLAN_EXAMPLES: &str = "\
+Examples:
+  agy-accounts plan 1 20x         # configure account 1 as 20x
+  agy-accounts plan 1             # print the plan of account 1
+  agy-accounts plan 1 --clear
+  agy-accounts plan --json        # list all configured plans";
+
+const SELECT_EXAMPLES: &str = "\
+Examples:
+  agy-accounts select
+  agy-accounts select --model claude-sonnet-5-5-high
+  agy-accounts select --json";
 
 const LINK_EXAMPLES: &str = "\
 Examples:
@@ -176,10 +196,47 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Create agy-1..agy-N symlinks to this executable.
+    /// Set, show or clear an account's subscription plan.
     #[command(
-        long_about = "Create symlinks agy-1 .. agy-COUNT pointing at this executable,\n\
-            replacing existing files of the same name.",
+        long_about = "Configure an account's subscription plan for `agyc` auto-selection.\n\n\
+            Built-in plans: 20x (min_weekly 0%, task_5h 10%) and 5x (min_weekly 0%,\n\
+            task_5h 40%). Override thresholds or add custom plans in\n\
+            ~/.agy-accounts/config.json. Stored in ~/.agy-accounts/<N>/plan.",
+        after_help = PLAN_EXAMPLES
+    )]
+    Plan {
+        /// Account number (1, 2, ...).
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        account: Option<u32>,
+        /// Subscription plan name (e.g. 20x, 5x).
+        #[arg(conflicts_with = "clear", requires = "account")]
+        plan: Option<String>,
+        /// Remove the plan configuration.
+        #[arg(long, requires = "account")]
+        clear: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview which account agyc would select without launching or reserving.
+    #[command(
+        long_about = "Preview which account `agyc` would choose for the target model.\n\n\
+            Uses the same quota snapshot, reservation accounting, on-demand refresh\n\
+            and tie-breaking rules as `agyc`, without launching agy or reserving quota.",
+        after_help = SELECT_EXAMPLES
+    )]
+    Select {
+        /// Model ID or display name (defaults to ~/.gemini/antigravity-cli/settings.json).
+        #[arg(long)]
+        model: Option<String>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create agy-1..agy-N and agyc symlinks to this executable.
+    #[command(
+        long_about = "Create symlinks agy-1 .. agy-COUNT and agyc pointing at this\n\
+            executable, replacing existing files of the same name.",
         after_help = LINK_EXAMPLES
     )]
     Link {
@@ -219,6 +276,9 @@ fn real_main() -> Result<i32> {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
     let paths = Paths::from_env()?;
+    if launcher::is_auto_argv0(&argv0) {
+        return launcher::run_auto(&paths, args.collect());
+    }
     if let Some(account) = launcher::account_from_argv0(&argv0) {
         return launcher::run(&paths, account, args.collect());
     }
@@ -233,6 +293,13 @@ fn real_main() -> Result<i32> {
             clear,
             json,
         } => alias_cmd(&paths, account, name, clear, json),
+        Cmd::Plan {
+            account,
+            plan,
+            clear,
+            json,
+        } => plan_cmd(&paths, account, plan, clear, json),
+        Cmd::Select { model, json } => select_cmd(&paths, model, json),
         Cmd::Usage { json } => show_usage(&paths, json),
         Cmd::Daemon {
             handover_version: true,
@@ -340,6 +407,13 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
         std::os::unix::fs::symlink(&exe, &link)?;
         links.push(link.display().to_string());
     }
+    let auto_link = dir.join("agyc");
+    if auto_link.symlink_metadata().is_ok() {
+        std::fs::remove_file(&auto_link)
+            .with_context(|| format!("replace {}", auto_link.display()))?;
+    }
+    std::os::unix::fs::symlink(&exe, &auto_link)?;
+    links.push(auto_link.display().to_string());
     if as_json {
         println!(
             "{}",
@@ -368,10 +442,18 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
         .map(|a| (*a, usage::load(paths, *a)))
         .collect();
     let aliases = alias::load_all(paths);
+    let plans = plan::load_all(paths);
     if as_json {
         let list: Vec<serde_json::Value> = records
             .iter()
-            .map(|(a, r)| json!({ "account": a, "alias": aliases.get(a), "usage": r }))
+            .map(|(a, r)| {
+                json!({
+                    "account": a,
+                    "alias": aliases.get(a),
+                    "plan": plans.get(a),
+                    "usage": r.as_ref().map(usage::public_record)
+                })
+            })
             .collect();
         let v = json!({ "daemon_running": daemon_started, "accounts": list });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -381,7 +463,7 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
         println!("no logged-in accounts; run agy-<N> and sign in first");
         return Ok(0);
     }
-    print!("{}", usage::render(&records, &aliases));
+    print!("{}", usage::render(&records, &aliases, &plans));
     if records.iter().all(|(_, r)| r.is_none()) {
         println!("no usage recorded yet; the daemon polls every 5 to 15 minutes");
     }
@@ -444,4 +526,71 @@ fn alias_cmd(
         println!("{message}");
     }
     Ok(0)
+}
+
+fn plan_cmd(
+    paths: &Paths,
+    account: Option<u32>,
+    plan_name: Option<String>,
+    clear: bool,
+    as_json: bool,
+) -> Result<i32> {
+    let Some(account) = account else {
+        let mut all: Vec<(u32, String)> = plan::load_all(paths).into_iter().collect();
+        all.sort_unstable();
+        if as_json {
+            let list: Vec<_> = all
+                .iter()
+                .map(|(n, p)| json!({ "account": n, "plan": p }))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        } else if all.is_empty() {
+            println!("no plans set; use: agy-accounts plan <N> <20x|5x>");
+        } else {
+            for (n, p) in all {
+                println!("agy-{n}\t{p}");
+            }
+        }
+        return Ok(0);
+    };
+    let (value, message) = if let Some(name) = plan_name {
+        let p = plan::set(paths, account, &name)?;
+        let m = format!("agy-{account} plan set to {p:?}");
+        (Some(p), m)
+    } else if clear {
+        let had = plan::clear(paths, account)?;
+        let m = if had {
+            format!("agy-{account} plan cleared")
+        } else {
+            format!("agy-{account} has no plan")
+        };
+        (None, m)
+    } else {
+        let p = plan::load(paths, account);
+        let m = p
+            .clone()
+            .unwrap_or_else(|| format!("agy-{account} has no plan"));
+        (p, m)
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "account": account, "plan": value }))?
+        );
+    } else {
+        println!("{message}");
+    }
+    Ok(0)
+}
+
+fn select_cmd(paths: &Paths, model: Option<String>, as_json: bool) -> Result<i32> {
+    let resolved = select::resolve_model_override(model.as_deref(), paths)?;
+    let report = launcher::preview_select(paths, &resolved)?;
+    let ok = report.selected.is_some();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", select::render_preview(&report));
+    }
+    Ok(if ok { 0 } else { 1 })
 }

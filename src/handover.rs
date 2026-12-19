@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -28,11 +28,15 @@ use rustix::fs::inotify;
 use rustix::io::FdFlags;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Daemon, FuseMount, Mount, fuse_config, fuse_config_gemini};
+use crate::daemon::{
+    DEFAULT_REFRESH_WAIT_TIMEOUT, Daemon, FuseMount, Mount, fuse_config, fuse_config_gemini,
+};
 use crate::fs::{AgyFs, Handle, Node, SharedHandle, State};
 use crate::log;
 use crate::paths::Paths;
+use crate::select::{ReservationBook, ReservationBookSnap};
 use crate::shared::{Owner, RegistrySnap, Shared, shared_kind};
+use crate::usage;
 
 pub const STATE_VERSION: u32 = 1;
 const SETTLE: Duration = Duration::from_secs(1);
@@ -51,6 +55,8 @@ struct Snapshot {
     gemini_mounts: Vec<MountSnap>,
     registry: RegistrySnap,
     conns: Vec<(u64, RawFd)>,
+    #[serde(default)]
+    reservations: ReservationBookSnap,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -264,22 +270,11 @@ fn snap_state(st: &State, fds: &mut Vec<RawFd>) -> FsSnap {
     }
 }
 
-/// Freeze, snapshot and exec the replacement. Returns only on failure, with
-/// the daemon left running as before.
-pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
-    let version = probe_version(exe)?;
-    if version != STATE_VERSION {
-        bail!("new binary uses handover state v{version}, this daemon writes v{STATE_VERSION}");
-    }
-    // Held until exec: no registration, mount change or FUSE request may run,
-    // no instance connection may close (its descriptor number is recorded),
-    // and no child may be spawned while descriptors lose close-on-exec.
-    let _setup = d.setup_lock.lock().unwrap();
-    let mounts = d.mounts.lock().unwrap();
-    let _frozen = d.gate.write().unwrap();
-    let conns_guard = d.conns.lock().unwrap();
-    let _no_spawn = d.spawn_lock.write().unwrap();
-
+fn build_snapshot_locked(
+    d: &Daemon,
+    mounts: &HashMap<u32, Mount>,
+    conns_guard: &HashMap<u64, RawFd>,
+) -> (Snapshot, Vec<RawFd>) {
     let mut fds = vec![d.listener_fd, d.lock_fd.as_raw_fd()];
     let mut mount_snaps = Vec::new();
     let mut gemini_snaps = Vec::new();
@@ -304,6 +299,7 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
     }
     let conns: Vec<(u64, RawFd)> = conns_guard.iter().map(|(k, v)| (*k, *v)).collect();
     fds.extend(conns.iter().map(|c| c.1));
+    let reservations = d.reservations.lock().unwrap().snapshot_for_handover();
     let snap = Snapshot {
         version: STATE_VERSION,
         handovers: d.handovers + 1,
@@ -313,12 +309,63 @@ pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
         gemini_mounts: gemini_snaps,
         registry: d.shared.snapshot(),
         conns,
+        reservations,
     };
+    (snap, fds)
+}
 
+fn write_snapshot_memfd(snap: &Snapshot) -> Result<File> {
     let memfd = rustix::fs::memfd_create("agy-accounts-handover", rustix::fs::MemfdFlags::empty())?;
     let mut state_file = File::from(memfd);
-    state_file.write_all(&serde_json::to_vec(&snap)?)?;
+    state_file.write_all(&serde_json::to_vec(snap)?)?;
     state_file.seek(SeekFrom::Start(0))?;
+    Ok(state_file)
+}
+
+/// Snapshot a running test daemon through the production handover snapshot path
+/// (duplicating descriptors so both daemons can coexist in the test process).
+#[cfg(test)]
+pub(crate) fn snapshot_for_test(d: &Daemon, new_listener_fd: RawFd, new_lock_fd: RawFd) -> Result<OwnedFd> {
+    let _setup = d.setup_lock.lock().unwrap();
+    let mounts = d.mounts.lock().unwrap();
+    let _frozen = d.gate.write().unwrap();
+    let conns_guard = d.conns.lock().unwrap();
+    let _no_spawn = d.spawn_lock.write().unwrap();
+
+    let (mut snap, _) = build_snapshot_locked(d, &mounts, &conns_guard);
+    snap.listener_fd = new_listener_fd;
+    snap.lock_fd = new_lock_fd;
+    snap.conns = snap
+        .conns
+        .into_iter()
+        .map(|(id, fd)| {
+            let dup = rustix::io::fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(fd) }, 0)
+                .unwrap();
+            (id, std::os::fd::IntoRawFd::into_raw_fd(dup))
+        })
+        .collect();
+    let file = write_snapshot_memfd(&snap)?;
+    Ok(OwnedFd::from(file))
+}
+
+/// Freeze, snapshot and exec the replacement. Returns only on failure, with
+/// the daemon left running as before.
+pub fn perform(d: &Daemon, exe: &Path) -> Result<()> {
+    let version = probe_version(exe)?;
+    if version != STATE_VERSION {
+        bail!("new binary uses handover state v{version}, this daemon writes v{STATE_VERSION}");
+    }
+    // Held until exec: no registration, mount change or FUSE request may run,
+    // no instance connection may close (its descriptor number is recorded),
+    // and no child may be spawned while descriptors lose close-on-exec.
+    let _setup = d.setup_lock.lock().unwrap();
+    let mounts = d.mounts.lock().unwrap();
+    let _frozen = d.gate.write().unwrap();
+    let conns_guard = d.conns.lock().unwrap();
+    let _no_spawn = d.spawn_lock.write().unwrap();
+
+    let (snap, fds) = build_snapshot_locked(d, &mounts, &conns_guard);
+    let state_file = write_snapshot_memfd(&snap)?;
 
     for fd in &fds {
         set_cloexec(*fd, false);
@@ -394,6 +441,14 @@ fn notify_resend(fd: BorrowedFd<'_>) {
 
 /// Rebuild the daemon from a handover snapshot in the freshly exec'd process.
 pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListener)> {
+    resume_inner(paths, state_fd, false)
+}
+
+pub(crate) fn resume_inner(
+    paths: Paths,
+    state_fd: RawFd,
+    _skip_mount: bool,
+) -> Result<(Arc<Daemon>, UnixListener)> {
     let mut raw = String::new();
     unsafe { File::from_raw_fd(state_fd) }.read_to_string(&mut raw)?;
     let snap: Snapshot = serde_json::from_str(&raw).context("parse handover state")?;
@@ -519,15 +574,24 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
         wake: (Mutex::new(false), std::sync::Condvar::new()),
         poll_wake: (Mutex::new(false), std::sync::Condvar::new()),
         spawn_lock: RwLock::new(()),
+        reservations: Mutex::new(ReservationBook::restore(snap.reservations)),
+        refresh: usage::RefreshCoordinator::new(),
+        refresh_wait_timeout: DEFAULT_REFRESH_WAIT_TIMEOUT,
+        #[cfg(test)]
+        test_poller: None,
+        #[cfg(test)]
+        test_skip_mount: _skip_mount,
+        #[cfg(test)]
+        test_handover_stopped: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        test_active_watchers: std::sync::atomic::AtomicUsize::new(0),
     });
     for (id, fd) in snap.conns {
         daemon.conns.lock().unwrap().insert(id, fd);
         let d = Arc::clone(&daemon);
         thread::spawn(move || {
-            let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
-            let mut sink = Vec::new();
-            let _ = stream.read_to_end(&mut sink);
-            d.instance_gone(id);
+            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            d.watch_instance_conn(id, BufReader::new(stream));
         });
     }
     log!(
@@ -615,5 +679,49 @@ mod tests {
             }
             Handle::File(_) => panic!("expected shared handle"),
         }
+    }
+
+    #[test]
+    fn snapshot_preserves_reservations_and_accepts_legacy_v1() {
+        let legacy_snap = r#"{
+            "version": 1,
+            "handovers": 2,
+            "listener_fd": 10,
+            "lock_fd": 11,
+            "mounts": [],
+            "registry": {"next_id": 1, "instances": [], "fallback": []},
+            "conns": []
+        }"#;
+        let parsed: Snapshot = serde_json::from_str(legacy_snap).unwrap();
+        assert_eq!(parsed.version, STATE_VERSION);
+        assert!(parsed.reservations.reservations.is_empty());
+
+        let mut book = ReservationBook::default();
+        let r1 = book.reserve(1, crate::model::ModelGroup::Gemini, 10.0, 100);
+        book.bind_instance(r1, 5);
+        book.commit_for_instance(5, r1);
+        let r2 = book.reserve(2, crate::model::ModelGroup::ThirdParty, 40.0, 200);
+        book.bind_instance(r2, 6);
+        let snap = Snapshot {
+            version: STATE_VERSION,
+            handovers: 3,
+            listener_fd: 10,
+            lock_fd: 11,
+            mounts: Vec::new(),
+            gemini_mounts: Vec::new(),
+            registry: RegistrySnap {
+                next_id: 6,
+                instances: Vec::new(),
+                fallback: Vec::new(),
+            },
+            conns: Vec::new(),
+            reservations: book.snapshot_for_handover(),
+        };
+        let encoded = serde_json::to_vec(&snap).unwrap();
+        let decoded: Snapshot = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.reservations.next_id, 2);
+        assert_eq!(decoded.reservations.reservations.len(), 2);
+        assert!(decoded.reservations.reservations[0].committed);
+        assert!(!decoded.reservations.reservations[1].committed);
     }
 }

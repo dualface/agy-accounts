@@ -1,11 +1,13 @@
-//! `agy-N`: register with the daemon, then run agy in a private mount namespace with the
-//! account's FUSE view mounted over `~/.gemini/antigravity-cli`.
+//! `agy-N` and `agyc`: register with the daemon, then run agy in a private
+//! mount namespace with the account's FUSE view mounted over
+//! `~/.gemini/antigravity-cli`.
 
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{Access, Mode, OFlags, access, openat};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, IsTerminal};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::paths::Paths;
 use crate::proto::{self, Request, Response};
+use crate::select::{self, ResolvedModel, SelectionReport};
 
 pub const ACCOUNT_ENV: &str = "AGY_ACCOUNT";
 
@@ -75,23 +78,61 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     ))
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|p| {
-        env::split_paths(&p)
+fn find_in_path_env(name: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    path_env.and_then(|p| {
+        env::split_paths(p)
             .map(|d| d.join(name))
-            .find(|c| c.is_file())
+            .find(|c| c.is_file() && access(c, Access::EXEC_OK).is_ok())
     })
 }
 
-pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
-    if let Some(p) = env::var_os("AGY_BIN") {
-        return Ok(PathBuf::from(p));
+fn ensure_executable(path: &Path, label: &str) -> Result<()> {
+    if !path.is_file() {
+        bail!("{label} not found at {}", path.display());
     }
-    let local = paths.home.join(".local/bin/agy");
+    access(path, Access::EXEC_OK)
+        .with_context(|| format!("{label} is not executable: {}", path.display()))?;
+    Ok(())
+}
+
+fn resolve_agy_binary(
+    agy_bin: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    home: &Path,
+) -> Result<PathBuf> {
+    if let Some(p) = agy_bin {
+        let path = PathBuf::from(p);
+        let resolved = if !p.as_bytes().contains(&b'/') {
+            find_in_path_env(p, path_env)
+                .ok_or_else(|| anyhow!("AGY_BIN {} not found in PATH", path.display()))?
+        } else {
+            path
+        };
+        ensure_executable(&resolved, "AGY_BIN")?;
+        return Ok(resolved);
+    }
+    let local = home.join(".local/bin/agy");
     if local.is_file() {
+        ensure_executable(&local, "agy")?;
         return Ok(local);
     }
-    find_in_path("agy").ok_or_else(|| anyhow!("agy not found; set AGY_BIN"))
+    let found = find_in_path_env(OsStr::new("agy"), path_env)
+        .ok_or_else(|| anyhow!("agy not found; set AGY_BIN"))?;
+    ensure_executable(&found, "agy")?;
+    Ok(found)
+}
+
+pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
+    let agy_bin = env::var_os("AGY_BIN");
+    let path_env = env::var_os("PATH");
+    resolve_agy_binary(agy_bin.as_deref(), path_env.as_deref(), &paths.home)
+}
+
+fn mount_helper_path() -> String {
+    format!(
+        "/usr/local/libexec/agy-mount-{}",
+        rustix::process::getuid().as_raw()
+    )
 }
 
 fn trusted_workspaces(cwd: &Path) -> Vec<String> {
@@ -111,6 +152,37 @@ fn trusted_workspaces(cwd: &Path) -> Vec<String> {
     v
 }
 
+fn build_helper_command(
+    helper: &str,
+    account: u32,
+    agy: &Path,
+    cwd: &Path,
+    agy_args: &[OsString],
+) -> Command {
+    let mut cmd = Command::new(helper);
+    let trust = serde_json::json!({ "trustedWorkspaces": trusted_workspaces(cwd) }).to_string();
+    cmd.env(ACCOUNT_ENV, account.to_string())
+        .arg(account.to_string())
+        .arg(std::process::id().to_string())
+        .arg(agy)
+        .arg("--dangerously-skip-permissions")
+        .arg("--settings")
+        .arg(trust)
+        .args(agy_args);
+    cmd
+}
+
+fn wait_for_child(mut child: std::process::Child) -> Result<i32> {
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+    }
+    let status = child.wait()?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
 pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> {
     if let Some(cur) = env::var_os(ACCOUNT_ENV) {
         bail!(
@@ -120,40 +192,240 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
     }
     crate::home::validate(&paths.home)?;
     crate::setup::preflight(paths, account)?;
-    let helper = format!(
-        "/usr/local/libexec/agy-mount-{}",
-        rustix::process::getuid().as_raw()
-    );
     let agy = agy_binary(paths)?;
-    let cwd = env::current_dir().context("current directory")?;
-    let (writer, reader) = register(paths, account, &cwd)?;
-    let mut cmd = Command::new(&helper);
-    let trust = serde_json::json!({ "trustedWorkspaces": trusted_workspaces(&cwd) }).to_string();
-    cmd.env(ACCOUNT_ENV, account.to_string())
-        .arg(account.to_string())
-        .arg(std::process::id().to_string())
-        .arg(&agy)
-        .arg("--dangerously-skip-permissions")
-        .arg("--settings")
-        .arg(trust)
-        .args(&agy_args);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("start {helper} (run make install)"))?;
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-    }
-    let status = child.wait()?;
-    drop(writer);
-    drop(reader);
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    run_with_helper(paths, account, agy_args, &mount_helper_path(), &agy)
 }
 
-type Registration = (UnixStream, BufReader<UnixStream>);
+pub(crate) fn run_with_helper(
+    paths: &Paths,
+    account: u32,
+    agy_args: Vec<OsString>,
+    helper: &str,
+    agy: &Path,
+) -> Result<i32> {
+    let cwd = env::current_dir().context("current directory")?;
+    let (writer, reader) = register(paths, account, &cwd)?;
+    let mut cmd = build_helper_command(helper, account, agy, &cwd, &agy_args);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("start {helper} (run make install)"))?;
+    let code = wait_for_child(child)?;
+    drop(writer);
+    drop(reader);
+    Ok(code)
+}
+
+pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
+    if let Some(cur) = env::var_os(ACCOUNT_ENV) {
+        bail!(
+            "already inside an agy-accounts session (account {}); nested launches are not supported",
+            cur.to_string_lossy()
+        );
+    }
+    crate::home::validate(&paths.home)?;
+    let agy = agy_binary(paths)?;
+    let helper = mount_helper_path();
+    ensure_executable(Path::new(&helper), "mount helper (run make install)")?;
+    let interactive = select::is_interactive(
+        &agy_args,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    );
+    let mut stderr = std::io::stderr();
+    run_auto_with_helper(
+        paths,
+        agy_args,
+        &helper,
+        &agy,
+        true,
+        interactive,
+        &mut stderr,
+    )
+}
+
+pub(crate) fn run_auto_with_helper<W: std::io::Write>(
+    paths: &Paths,
+    agy_args: Vec<OsString>,
+    helper: &str,
+    agy: &Path,
+    run_preflight: bool,
+    interactive: bool,
+    err_out: &mut W,
+) -> Result<i32> {
+    let resolved = select::resolve_model(&agy_args, paths)?;
+    ensure_executable(agy, "agy")?;
+    let cwd = env::current_dir().context("current directory")?;
+    let acquired = match acquire(paths, &resolved, &cwd)? {
+        AcquireOutcome::Acquired(a) => a,
+        AcquireOutcome::Failed(report) => {
+            let _ = writeln!(err_out, "agyc: {}", select::format_failure(&report));
+            return Ok(1);
+        }
+    };
+    let (mut writer, reader) = acquired.conn;
+    if run_preflight
+        && let Err(e) = crate::setup::preflight(paths, acquired.account)
+    {
+        let _ = proto::send(
+            &mut writer,
+            &Request::ReleaseReservation {
+                reservation_id: acquired.reservation_id,
+            },
+        );
+        drop(writer);
+        drop(reader);
+        return Err(e);
+    }
+    let mut cmd = build_helper_command(helper, acquired.account, agy, &cwd, &agy_args);
+    if interactive
+        && Path::new(helper).is_file()
+        && let Some(line) = select::format_launch_line(&acquired.report)
+    {
+        let _ = writeln!(err_out, "{line}");
+    }
+    let child = match cmd
+        .spawn()
+        .with_context(|| format!("start {helper} (run make install)"))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = proto::send(
+                &mut writer,
+                &Request::ReleaseReservation {
+                    reservation_id: acquired.reservation_id,
+                },
+            );
+            drop(writer);
+            drop(reader);
+            return Err(e);
+        }
+    };
+    let _ = proto::send(
+        &mut writer,
+        &Request::CommitReservation {
+            reservation_id: acquired.reservation_id,
+        },
+    );
+    let code = wait_for_child(child)?;
+    drop(writer);
+    drop(reader);
+    Ok(code)
+}
+
+/// Preview selection through the daemon (so live reservations, instance counts
+/// and on-demand refresh match `agyc`).
+pub fn preview_select(paths: &Paths, resolved: &ResolvedModel) -> Result<SelectionReport> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let attempt = (|| -> Result<Option<SelectionReport>> {
+            let stream = connect_or_spawn(paths)?;
+            let mut writer = stream.try_clone()?;
+            let mut reader = BufReader::new(stream);
+            let req = Request::Select {
+                model: resolved.model.clone(),
+                model_source: resolved.source.clone(),
+                group: resolved.group,
+            };
+            if proto::send(&mut writer, &req).is_err() {
+                return Ok(None);
+            }
+            match proto::recv::<_, Response>(&mut reader) {
+                Ok(Some(Response::Selection(report))) => Ok(Some(*report)),
+                Ok(Some(Response::Error { message })) => bail!("daemon: {message}"),
+                Ok(Some(other)) => bail!("unexpected daemon reply: {other:?}"),
+                Ok(None) | Err(_) => Ok(None),
+            }
+        })()?;
+        if let Some(report) = attempt {
+            return Ok(report);
+        }
+        if Instant::now() > deadline {
+            bail!(
+                "daemon kept closing the connection; see {}",
+                paths.log().display()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub(crate) type Registration = (UnixStream, BufReader<UnixStream>);
+
+pub(crate) struct AcquiredSession {
+    pub(crate) account: u32,
+    pub(crate) reservation_id: u64,
+    pub(crate) report: SelectionReport,
+    pub(crate) conn: Registration,
+}
+
+pub(crate) enum AcquireOutcome {
+    Acquired(AcquiredSession),
+    Failed(SelectionReport),
+}
+
+pub(crate) fn acquire(
+    paths: &Paths,
+    resolved: &ResolvedModel,
+    cwd: &Path,
+) -> Result<AcquireOutcome> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let attempt = (|| -> Result<Option<AcquireOutcome>> {
+            let stream = connect_or_spawn(paths)?;
+            let mut writer = stream.try_clone()?;
+            let mut reader = BufReader::new(stream);
+            let req = Request::Acquire {
+                model: resolved.model.clone(),
+                model_source: resolved.source.clone(),
+                group: resolved.group,
+                pid: std::process::id(),
+                cwd: cwd.display().to_string(),
+            };
+            if proto::send(&mut writer, &req).is_err() {
+                return Ok(None);
+            }
+            match proto::recv::<_, Response>(&mut reader) {
+                Ok(Some(Response::Acquired {
+                    account,
+                    reservation_id,
+                    mountpoint,
+                    report,
+                })) => {
+                    let expected = paths.account(account).mnt;
+                    if Path::new(&mountpoint) != expected {
+                        let _ = proto::send(
+                            &mut writer,
+                            &Request::ReleaseReservation { reservation_id },
+                        );
+                        bail!("daemon returned unexpected mountpoint {mountpoint}");
+                    }
+                    Ok(Some(AcquireOutcome::Acquired(AcquiredSession {
+                        account,
+                        reservation_id,
+                        report: *report,
+                        conn: (writer, reader),
+                    })))
+                }
+                Ok(Some(Response::AcquireFailed(report))) => {
+                    Ok(Some(AcquireOutcome::Failed(*report)))
+                }
+                Ok(Some(Response::Error { message })) => bail!("daemon: {message}"),
+                Ok(Some(other)) => bail!("unexpected daemon reply: {other:?}"),
+                Ok(None) | Err(_) => Ok(None),
+            }
+        })()?;
+        if let Some(outcome) = attempt {
+            return Ok(outcome);
+        }
+        if Instant::now() > deadline {
+            bail!(
+                "daemon kept closing the connection; see {}",
+                paths.log().display()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// Register this instance. A connection dropped before the reply (the daemon
 /// was handing over or exiting) is retried with a fresh connection.
@@ -199,6 +471,10 @@ fn register(paths: &Paths, account: u32, cwd: &Path) -> Result<Registration> {
     }
 }
 
+pub fn is_auto_argv0(argv0: &OsStr) -> bool {
+    Path::new(argv0).file_name().and_then(OsStr::to_str) == Some("agyc")
+}
+
 pub fn account_from_argv0(argv0: &OsStr) -> Option<u32> {
     let name = Path::new(argv0).file_name()?.to_str()?;
     let n = name.strip_prefix("agy-")?;
@@ -213,7 +489,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_account_links() {
+    fn parses_account_and_auto_links() {
+        assert!(is_auto_argv0(OsStr::new("/home/u/.local/bin/agyc")));
+        assert!(is_auto_argv0(OsStr::new("agyc")));
+        assert!(!is_auto_argv0(OsStr::new("agy-1")));
+        assert!(!is_auto_argv0(OsStr::new("agy-accounts")));
         assert_eq!(
             account_from_argv0(OsStr::new("/home/u/.local/bin/agy-2")),
             Some(2)
@@ -222,5 +502,51 @@ mod tests {
         assert_eq!(account_from_argv0(OsStr::new("agy-0")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy-accounts")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy")), None);
+    }
+
+    #[test]
+    fn resolves_bare_agy_bin_via_path_and_checks_executability() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("agy-bin-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let wrapper = bin_dir.join("agy-wrapper");
+        std::fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let nonexec = bin_dir.join("agy-nonexec");
+        std::fs::write(&nonexec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let resolved = resolve_agy_binary(
+            Some(OsStr::new("agy-wrapper")),
+            Some(bin_dir.as_os_str()),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(resolved, wrapper);
+
+        assert!(
+            resolve_agy_binary(
+                Some(OsStr::new("agy-nonexec")),
+                Some(bin_dir.as_os_str()),
+                &dir,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_agy_binary(Some(nonexec.as_os_str()), Some(bin_dir.as_os_str()), &dir).is_err()
+        );
+        assert!(
+            resolve_agy_binary(
+                Some(OsStr::new("missing-wrapper")),
+                Some(bin_dir.as_os_str()),
+                &dir,
+            )
+            .is_err()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

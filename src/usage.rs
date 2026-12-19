@@ -7,12 +7,12 @@
 //! the last successful data even when the latest poll failed) and every poll
 //! in `usage-history.jsonl`, trimmed to `HISTORY_KEEP`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use crate::alias;
 use crate::daemon::Daemon;
 use crate::log;
 use crate::paths::Paths;
+use crate::select::ModelGroup;
 
 const ACTIVE_ROUND: i64 = 300;
 const IDLE_ROUND: i64 = 900;
@@ -48,7 +49,8 @@ pub struct Bucket {
     pub id: String,
     pub name: String,
     pub window: String,
-    pub remaining_fraction: f64,
+    #[serde(default)]
+    pub remaining_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_time: Option<String>,
 }
@@ -116,7 +118,10 @@ pub fn parse_usage(stdout: &str) -> Result<Vec<Group>> {
                         id: b["id"].as_str().unwrap_or_default().to_string(),
                         name: b["name"].as_str().unwrap_or_default().to_string(),
                         window: b["window"].as_str().unwrap_or_default().to_string(),
-                        remaining_fraction: b["remaining_fraction"].as_f64().unwrap_or(0.0),
+                        remaining_fraction: b
+                            .get("remaining_fraction")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite()),
                         reset_time: b["reset_time"]
                             .as_str()
                             .filter(|s| !s.is_empty())
@@ -137,7 +142,7 @@ fn first_error_line(s: &str) -> String {
         .to_string()
 }
 
-fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
+pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let paths = &d.paths;
     let exe = crate::handover::current_exe_path();
     let dir = paths.account(account).dir;
@@ -204,6 +209,41 @@ pub fn load(paths: &Paths, account: u32) -> Option<Record> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Normalize a cached record for public `usage --json` output so missing/null
+/// fractions keep the legacy numeric `0.0` contract while on-disk cache retains
+/// `None` for selection and reservation-coverage checks.
+pub fn public_record(rec: &Record) -> Record {
+    let mut out = rec.clone();
+    for g in &mut out.groups {
+        for b in &mut g.buckets {
+            if b.remaining_fraction.is_none() {
+                b.remaining_fraction = Some(0.0);
+            }
+        }
+    }
+    out
+}
+
+fn append_history(dir: &Path, rec: &Record) -> Result<()> {
+    let mut line = if rec.ok {
+        serde_json::to_vec(rec)?
+    } else {
+        serde_json::to_vec(&Record {
+            groups: Vec::new(),
+            ..rec.clone()
+        })?
+    };
+    line.push(b'\n');
+    let history = dir.join(HISTORY);
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&history)?
+        .write_all(&line)?;
+    trim_history(&history)
+}
+
+#[cfg(test)]
 fn record(paths: &Paths, account: u32, result: Result<Vec<Group>>) -> Result<()> {
     let now = Timestamp::now().to_string();
     let prev = load(paths, account);
@@ -226,22 +266,178 @@ fn record(paths: &Paths, account: u32, result: Result<Vec<Group>>) -> Result<()>
         },
     };
     let dir = paths.account(account).dir;
+    fs::create_dir_all(&dir)?;
     crate::shared::write_atomic(&dir.join(LATEST), &serde_json::to_vec_pretty(&rec)?)?;
-    let mut line = serde_json::to_vec(&rec)?;
-    if !rec.ok {
-        line = serde_json::to_vec(&Record {
-            groups: Vec::new(),
-            ..rec
-        })?;
+    append_history(&dir, &rec)
+}
+
+/// Atomically publish `usage.json` and, on success, clear reservations for
+/// `account` that were already committed when the poll started and covered by
+/// valid returned buckets. On poll or disk failure, reservations are preserved.
+pub(crate) fn publish_poll_result(
+    d: &Daemon,
+    account: u32,
+    committed_at_start: &HashSet<u64>,
+    result: Result<Vec<Group>>,
+) -> Result<()> {
+    let now = Timestamp::now().to_string();
+    let (rec, covered) = match result {
+        Ok(groups) => {
+            let covered = ModelGroup::covered_groups(&groups);
+            (
+                Record {
+                    account,
+                    polled_at: now.clone(),
+                    ok: true,
+                    error: None,
+                    last_success_at: Some(now),
+                    groups,
+                },
+                Some(covered),
+            )
+        }
+        Err(e) => {
+            let prev = load(&d.paths, account);
+            (
+                Record {
+                    account,
+                    polled_at: now,
+                    ok: false,
+                    error: Some(format!("{e:#}")),
+                    last_success_at: prev.as_ref().and_then(|p| p.last_success_at.clone()),
+                    groups: prev.map(|p| p.groups).unwrap_or_default(),
+                },
+                None,
+            )
+        }
+    };
+    let dir = d.paths.account(account).dir;
+    fs::create_dir_all(&dir)?;
+    let latest_bytes = serde_json::to_vec_pretty(&rec)?;
+    {
+        let mut book = d.reservations.lock().unwrap();
+        crate::shared::write_atomic(&dir.join(LATEST), &latest_bytes)?;
+        if let Some(covered_groups) = &covered {
+            book.clear_covered(account, covered_groups, committed_at_start);
+        }
     }
-    line.push(b'\n');
-    let history = dir.join(HISTORY);
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&history)?
-        .write_all(&line)?;
-    trim_history(&history)
+    append_history(&dir, &rec)
+}
+
+#[derive(Default)]
+struct RefreshState {
+    completed_gen: HashMap<u32, u64>,
+    pending: Vec<u32>,
+    in_flight: Option<u32>,
+}
+
+/// Single-flight coordinator between `poll_loop` and on-demand refresh callers.
+pub struct RefreshCoordinator {
+    state: Mutex<RefreshState>,
+    cv: Condvar,
+}
+
+impl RefreshCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(RefreshState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Enqueue missing/stale accounts for urgent refresh (deduplicating against
+    /// pending and in-flight polls) and wait with a bounded budget scaled to
+    /// the serial poll slots ahead of and including the requested accounts.
+    pub fn request_and_wait(
+        &self,
+        wake: impl Fn(),
+        accounts: &[u32],
+        per_account_timeout: Duration,
+    ) -> bool {
+        if accounts.is_empty() {
+            return true;
+        }
+        let (targets, slots) = {
+            let mut st = self.state.lock().unwrap();
+            let mut seen = HashSet::new();
+            let mut targets = Vec::new();
+            for &acc in accounts {
+                if !seen.insert(acc) {
+                    continue;
+                }
+                let target = st.completed_gen.get(&acc).copied().unwrap_or(0) + 1;
+                if st.in_flight != Some(acc) && !st.pending.contains(&acc) {
+                    st.pending.push(acc);
+                }
+                targets.push((acc, target));
+            }
+            let max_pending_pos = targets
+                .iter()
+                .filter_map(|(acc, _)| st.pending.iter().position(|p| p == acc).map(|i| i + 1))
+                .max()
+                .unwrap_or(0);
+            let in_flight_slot = usize::from(st.in_flight.is_some());
+            let slots = (in_flight_slot + max_pending_pos).clamp(1, 32) as u32;
+            (targets, slots)
+        };
+        wake();
+        let deadline = Instant::now() + per_account_timeout.saturating_mul(slots);
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            let done = targets
+                .iter()
+                .all(|(acc, target)| guard.completed_gen.get(acc).copied().unwrap_or(0) >= *target);
+            if done {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (g, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = g;
+        }
+    }
+
+    pub fn pop_pending(&self) -> Option<u32> {
+        let mut st = self.state.lock().unwrap();
+        if st.pending.is_empty() {
+            return None;
+        }
+        let acc = st.pending.remove(0);
+        st.in_flight = Some(acc);
+        Some(acc)
+    }
+
+    pub fn begin_background(&self, account: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.pending.retain(|&a| a != account);
+        st.in_flight = Some(account);
+    }
+
+    pub fn finish(&self, account: u32) {
+        let mut st = self.state.lock().unwrap();
+        if st.in_flight == Some(account) {
+            st.in_flight = None;
+        }
+        *st.completed_gen.entry(account).or_insert(0) += 1;
+        self.cv.notify_all();
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.state.lock().unwrap().pending.is_empty()
+    }
+}
+
+fn poll_one(d: &Daemon, account: u32) {
+    let committed_at_start = d.reservations.lock().unwrap().committed_ids(account);
+    let result = d.run_usage_poll(account);
+    if let Err(e) = &result {
+        log!("account {account}: usage poll failed: {e:#}");
+    }
+    if let Err(e) = publish_poll_result(d, account, &committed_at_start, result) {
+        log!("account {account}: cannot record usage: {e:#}");
+    }
 }
 
 fn trim_history(path: &Path) -> Result<()> {
@@ -321,10 +517,19 @@ fn agy_running(paths: &Paths) -> bool {
         })
 }
 
-/// Daemon thread: poll every logged-in account, one at a time.
+/// Daemon thread: poll every logged-in account, one at a time, while also
+/// serving urgent on-demand refreshes immediately.
 pub fn poll_loop(d: Arc<Daemon>) {
     loop {
+        if let Some(urgent) = d.refresh.pop_pending() {
+            poll_one(&d, urgent);
+            d.refresh.finish(urgent);
+            continue;
+        }
         d.clear_poll_wake();
+        if d.refresh.has_pending() {
+            continue;
+        }
         let accounts = accounts(&d.paths);
         if accounts.is_empty() {
             d.wait_poll_wake(NO_ACCOUNTS_RECHECK);
@@ -337,17 +542,34 @@ pub fn poll_loop(d: Arc<Daemon>) {
             d.wait_poll_wake(Duration::from_secs(secs as u64));
             continue;
         }
+        let mut polled_this_round = HashSet::new();
         for (i, account) in accounts.iter().enumerate() {
+            while let Some(urgent) = d.refresh.pop_pending() {
+                poll_one(&d, urgent);
+                d.refresh.finish(urgent);
+                polled_this_round.insert(urgent);
+            }
+            if polled_this_round.contains(account) {
+                continue;
+            }
             if i > 0 {
-                thread::sleep(GAP);
+                d.clear_poll_wake();
+                if !d.refresh.has_pending() {
+                    d.wait_poll_wake(GAP);
+                }
+                while let Some(urgent) = d.refresh.pop_pending() {
+                    poll_one(&d, urgent);
+                    d.refresh.finish(urgent);
+                    polled_this_round.insert(urgent);
+                }
+                if polled_this_round.contains(account) {
+                    continue;
+                }
             }
-            let result = run_usage(&d, *account);
-            if let Err(e) = &result {
-                log!("account {account}: usage poll failed: {e:#}");
-            }
-            if let Err(e) = record(&d.paths, *account, result) {
-                log!("account {account}: cannot record usage: {e:#}");
-            }
+            d.refresh.begin_background(*account);
+            poll_one(&d, *account);
+            d.refresh.finish(*account);
+            polled_this_round.insert(*account);
         }
     }
 }
@@ -373,7 +595,7 @@ fn ago(ts: &str) -> String {
     }
 }
 
-fn until(ts: &str) -> String {
+pub fn until(ts: &str) -> String {
     let Ok(t) = ts.parse::<Timestamp>() else {
         return String::new();
     };
@@ -389,9 +611,14 @@ fn until(ts: &str) -> String {
     }
 }
 
-pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>) -> String {
-    let mut rows: Vec<[String; 6]> = vec![[
+pub fn render(
+    records: &[(u32, Option<Record>)],
+    aliases: &HashMap<u32, String>,
+    plans: &HashMap<u32, String>,
+) -> String {
+    let mut rows: Vec<[String; 7]> = vec![[
         "ACCOUNT".into(),
+        "PLAN".into(),
         "GROUP".into(),
         "WINDOW".into(),
         "REMAINING".into(),
@@ -401,9 +628,11 @@ pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>)
     let mut notes = Vec::new();
     for (account, rec) in records {
         let name = alias::display(*account, aliases.get(account).map(String::as_str));
+        let plan = plans.get(account).cloned().unwrap_or_else(|| "-".into());
         let Some(rec) = rec else {
             rows.push([
                 name,
+                plan,
                 "-".into(),
                 "-".into(),
                 "-".into(),
@@ -427,6 +656,7 @@ pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>)
         if rec.groups.is_empty() {
             rows.push([
                 name,
+                plan,
                 "-".into(),
                 "-".into(),
                 "-".into(),
@@ -440,9 +670,15 @@ pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>)
             for b in &g.buckets {
                 rows.push([
                     if first { name.clone() } else { String::new() },
+                    if first { plan.clone() } else { String::new() },
                     g.name.clone(),
                     b.window.clone(),
-                    format!("{:.0}%", b.remaining_fraction * 100.0),
+                    match b.remaining_fraction {
+                        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {
+                            format!("{:.0}%", v * 100.0)
+                        }
+                        _ => "-".into(),
+                    },
                     b.reset_time.as_deref().map(until).unwrap_or_default(),
                     if first {
                         updated.clone()
@@ -454,7 +690,7 @@ pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>)
             }
         }
     }
-    let widths: Vec<usize> = (0..6)
+    let widths: Vec<usize> = (0..7)
         .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
@@ -463,7 +699,7 @@ pub fn render(records: &[(u32, Option<Record>)], aliases: &HashMap<u32, String>)
             .iter()
             .enumerate()
             .map(|(c, v)| {
-                if c == 3 {
+                if c == 4 {
                     format!("{v:>w$}", w = widths[c])
                 } else {
                     format!("{v:<w$}", w = widths[c])
@@ -496,9 +732,9 @@ mod tests {
         let g = parse_usage(SAMPLE).unwrap();
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].buckets[0].window, "weekly");
-        assert!((g[0].buckets[0].remaining_fraction - 0.168).abs() < 1e-9);
+        assert!((g[0].buckets[0].remaining_fraction.unwrap() - 0.168).abs() < 1e-9);
         assert_eq!(g[0].buckets[1].reset_time, None);
-        assert_eq!(g[1].buckets[0].remaining_fraction, 1.0);
+        assert_eq!(g[1].buckets[0].remaining_fraction, Some(1.0));
     }
 
     #[test]
@@ -522,9 +758,12 @@ mod tests {
         let out = render(
             &[(1, None), (2, Some(rec))],
             &HashMap::from([(2, "work".to_string())]),
+            &HashMap::from([(2, "20x".to_string())]),
         );
         assert!(out.lines().next().unwrap().starts_with("ACCOUNT"));
+        assert!(out.lines().next().unwrap().contains("PLAN"));
         assert!(out.contains("agy-1"));
+        assert!(out.contains("20x"));
         assert!(out.contains("17%"));
         assert!(out.contains("work (agy-2): last poll failed"));
     }
