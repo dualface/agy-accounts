@@ -327,6 +327,8 @@ scripts/release.sh X.Y.Z      # 或 make release VERSION=X.Y.Z
 - 推送之后失败（workflow 失败或超时、tap 未同步）：修复原因（例如在 GitHub 上重跑 workflow）后，运行 `scripts/release.sh --resume X.Y.Z`，只重做等待 workflow 和确认 tap 两步。
 - 只想推送、稍后再确认：加 `--no-wait`，之后用 `--resume` 确认。
 
+修改发版脚本后，提交改动并运行 `tests/release_script.sh`。它把当前提交推到一个临时的本地 bare 仓库，用假的 `gh` 和同步脚本替身，在本机验证前提检查、回退、推送和 `--resume` 的各条路径，不访问 GitHub。
+
 ## 许可证
 
 [MIT](LICENSE)
