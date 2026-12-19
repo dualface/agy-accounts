@@ -947,3 +947,6 @@ fn default_plan_refreshes_and_requires_full_five_hour_quota() {
     );
     fs::remove_dir_all(paths.home).unwrap();
 }
+
+#[path = "refresh_tests.rs"]
+mod refresh_tests;

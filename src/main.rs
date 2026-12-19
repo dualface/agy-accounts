@@ -208,6 +208,16 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Refresh quota usage now and wait for the results.
+    #[command(after_help = "Examples:\n  agy-accounts refresh\n  agy-accounts refresh 3 --json")]
+    Refresh {
+        /// Account number (defaults to all logged-in accounts).
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        account: Option<u32>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the latest recorded quota usage of every account.
     #[command(
         long_about = "Show the latest quota usage recorded for every logged-in account.\n\n\
@@ -215,7 +225,7 @@ enum Cmd {
             every 5 minutes while any agy process runs and every 15 minutes\n\
             otherwise, and keeps the results in ~/.agy-accounts/<N>/usage.json\n\
             (history in usage-history.jsonl, 7 days). This command reads those\n\
-            records and starts the daemon if it is not running.",
+            records and starts the daemon if it is not running. Use `refresh` to update now.",
         after_help = USAGE_EXAMPLES
     )]
     Usage {
@@ -397,6 +407,17 @@ fn real_main() -> Result<i32> {
         } => plan_cmd(&paths, account, plan, clear, json),
         Cmd::Select { model, json } => select_cmd(&paths, model, json),
         Cmd::Usage { json } => show_usage(&paths, json),
+        Cmd::Refresh { account, json } => match refresh_usage(&paths, account) {
+            Ok(accounts) => print_usage(&paths, &accounts, true, true, json),
+            Err(e) if json => {
+                println!(
+                    "{}",
+                    json!({"ok":false, "message":format!("{e:#}"), "accounts":[]})
+                );
+                Ok(1)
+            }
+            Err(e) => Err(e),
+        },
         Cmd::Daemon {
             handover_version: true,
             ..
@@ -552,17 +573,41 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
 fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
     let daemon_started =
         launcher::connect(paths).is_some() || launcher::connect_or_spawn(paths).is_ok();
-    let mut accounts = usage::accounts(paths);
-    for n in 1..=64 {
-        if !accounts.contains(&n) && usage::load(paths, n).is_some() {
-            accounts.push(n);
-        }
+    print_usage(
+        paths,
+        &usage::accounts(paths),
+        daemon_started,
+        false,
+        as_json,
+    )
+}
+
+fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<u32>> {
+    let mut stream = launcher::connect_or_spawn(paths)?;
+    proto::send(&mut stream, &Request::Refresh { account })?;
+    match proto::recv(&mut BufReader::new(stream))? {
+        Some(Response::Refreshed { accounts }) => Ok(accounts),
+        Some(Response::Error { message }) => bail!("{message}"),
+        Some(other) => bail!("unexpected daemon reply: {other:?}"),
+        None => bail!("daemon closed the connection; if outdated, run agy-accounts restart"),
     }
-    accounts.sort_unstable();
+}
+
+fn print_usage(
+    paths: &Paths,
+    accounts: &[u32],
+    daemon_started: bool,
+    refreshed: bool,
+    as_json: bool,
+) -> Result<i32> {
     let records: Vec<(u32, Option<usage::Record>)> = accounts
         .iter()
         .map(|a| (*a, usage::load(paths, *a)))
         .collect();
+    let failed = refreshed
+        && records
+            .iter()
+            .any(|(_, r)| !r.as_ref().is_some_and(|r| r.ok));
     let aliases = alias::load_all(paths);
     let plans = plan::load_all(paths);
     if as_json {
@@ -577,22 +622,31 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
                 })
             })
             .collect();
-        let v = json!({ "daemon_running": daemon_started, "accounts": list });
+        let mut v = json!({ "daemon_running": daemon_started, "accounts": list });
+        if refreshed {
+            v["ok"] = json!(!failed);
+        }
         println!("{}", serde_json::to_string_pretty(&v)?);
-        return Ok(0);
+        return Ok(i32::from(failed));
     }
     if records.is_empty() {
         println!("no logged-in accounts; run agy-<N> and sign in first");
         return Ok(0);
     }
     print!("{}", usage::render(&records, &aliases, &plans));
-    if records.iter().all(|(_, r)| r.is_none()) {
-        println!("no usage recorded yet; the daemon polls every 5 to 15 minutes");
+    if records.iter().any(|(_, r)| r.is_none()) {
+        println!("missing or outdated usage; run agy-accounts refresh to update");
+    } else if !refreshed
+        && records
+            .iter()
+            .any(|(_, r)| r.as_ref().is_some_and(|r| !r.ok))
+    {
+        println!("showing cached results; run agy-accounts refresh to retry now");
     }
     if !daemon_started {
         eprintln!("agy-accounts: daemon is not running; usage will not refresh");
     }
-    Ok(0)
+    Ok(i32::from(failed))
 }
 
 fn alias_cmd(

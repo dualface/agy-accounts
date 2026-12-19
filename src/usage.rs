@@ -12,7 +12,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+
+mod refresh;
+pub use refresh::RefreshCoordinator;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -254,8 +257,20 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
 pub fn load(paths: &Paths, account: u32) -> Option<Record> {
     #[cfg(target_os = "macos")]
     check_poll_paths(paths, account).ok()?;
-    let bytes = fs::read(paths.account(account).dir.join(LATEST)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let ap = paths.account(account);
+    let file = fs::File::open(ap.dir.join(LATEST)).ok()?;
+    // An account number can be reused after login. Never carry quota or an
+    // error from before the most recent login file update into the new view.
+    let cached = file.metadata().ok()?.modified().ok()?;
+    if OAUTH_TOKEN_FILES.iter().any(|name| {
+        fs::metadata(ap.store.join(name))
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| modified > cached)
+    }) {
+        return None;
+    }
+    let rec: Record = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    (rec.account == account).then_some(rec)
 }
 
 /// Normalize a cached record for public `usage --json` output so missing/null
@@ -376,111 +391,6 @@ pub(crate) fn publish_poll_result(
     append_history(&dir, &rec)
 }
 
-#[derive(Default)]
-struct RefreshState {
-    completed_gen: HashMap<u32, u64>,
-    pending: Vec<u32>,
-    in_flight: Option<u32>,
-}
-
-/// Single-flight coordinator between `poll_loop` and on-demand refresh callers.
-pub struct RefreshCoordinator {
-    state: Mutex<RefreshState>,
-    cv: Condvar,
-}
-
-impl RefreshCoordinator {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(RefreshState::default()),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Enqueue missing/stale accounts for urgent refresh (deduplicating against
-    /// pending and in-flight polls) and wait with a bounded budget scaled to
-    /// the serial poll slots ahead of and including the requested accounts.
-    pub fn request_and_wait(
-        &self,
-        wake: impl Fn(),
-        accounts: &[u32],
-        per_account_timeout: Duration,
-    ) -> bool {
-        if accounts.is_empty() {
-            return true;
-        }
-        let (targets, slots) = {
-            let mut st = self.state.lock().unwrap();
-            let mut seen = HashSet::new();
-            let mut targets = Vec::new();
-            for &acc in accounts {
-                if !seen.insert(acc) {
-                    continue;
-                }
-                let target = st.completed_gen.get(&acc).copied().unwrap_or(0) + 1;
-                if st.in_flight != Some(acc) && !st.pending.contains(&acc) {
-                    st.pending.push(acc);
-                }
-                targets.push((acc, target));
-            }
-            let max_pending_pos = targets
-                .iter()
-                .filter_map(|(acc, _)| st.pending.iter().position(|p| p == acc).map(|i| i + 1))
-                .max()
-                .unwrap_or(0);
-            let in_flight_slot = usize::from(st.in_flight.is_some());
-            let slots = (in_flight_slot + max_pending_pos).clamp(1, 32) as u32;
-            (targets, slots)
-        };
-        wake();
-        let deadline = Instant::now() + per_account_timeout.saturating_mul(slots);
-        let mut guard = self.state.lock().unwrap();
-        loop {
-            let done = targets
-                .iter()
-                .all(|(acc, target)| guard.completed_gen.get(acc).copied().unwrap_or(0) >= *target);
-            if done {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (g, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
-            guard = g;
-        }
-    }
-
-    pub fn pop_pending(&self) -> Option<u32> {
-        let mut st = self.state.lock().unwrap();
-        if st.pending.is_empty() {
-            return None;
-        }
-        let acc = st.pending.remove(0);
-        st.in_flight = Some(acc);
-        Some(acc)
-    }
-
-    pub fn begin_background(&self, account: u32) {
-        let mut st = self.state.lock().unwrap();
-        st.pending.retain(|&a| a != account);
-        st.in_flight = Some(account);
-    }
-
-    pub fn finish(&self, account: u32) {
-        let mut st = self.state.lock().unwrap();
-        if st.in_flight == Some(account) {
-            st.in_flight = None;
-        }
-        *st.completed_gen.entry(account).or_insert(0) += 1;
-        self.cv.notify_all();
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !self.state.lock().unwrap().pending.is_empty()
-    }
-}
-
 fn poll_one(d: &Daemon, account: u32) {
     // Darwin cannot reattach a child poll after exec. Finish publishing
     // the result (including reservation coverage) before handing over.
@@ -491,7 +401,9 @@ fn poll_one(d: &Daemon, account: u32) {
     if let Err(e) = &result {
         log!("account {account}: usage poll failed: {e:#}");
     }
-    if let Err(e) = publish_poll_result(d, account, &committed_at_start, result) {
+    let recorded = publish_poll_result(d, account, &committed_at_start, result);
+    d.refresh.finish(account, recorded.is_ok());
+    if let Err(e) = recorded {
         log!("account {account}: cannot record usage: {e:#}");
     }
 }
@@ -516,15 +428,13 @@ fn trim_history(path: &Path) -> Result<()> {
 }
 
 fn last_round_start(paths: &Paths, accounts: &[u32]) -> Option<i64> {
-    if accounts.iter().any(|a| load(paths, *a).is_none()) {
-        return None;
+    // An urgent poll of one account must not postpone every other account.
+    let mut oldest = None;
+    for &account in accounts {
+        let timestamp = load(paths, account)?.polled_at.parse::<Timestamp>().ok()?;
+        oldest = Some(oldest.map_or(timestamp, |t: Timestamp| t.min(timestamp)));
     }
-    accounts
-        .iter()
-        .filter_map(|a| load(paths, *a)?.polled_at.parse::<Timestamp>().ok())
-        .map(|t| t.as_second())
-        .max()
-        .map(|newest| newest - (accounts.len().saturating_sub(1) as i64) * GAP.as_secs() as i64)
+    oldest.map(|t| t.as_second())
 }
 
 /// Daemon thread: poll every logged-in account, one at a time.
@@ -580,7 +490,6 @@ pub fn poll_loop(d: Arc<Daemon>) {
     loop {
         if let Some(urgent) = d.refresh.pop_pending() {
             poll_one(&d, urgent);
-            d.refresh.finish(urgent);
             continue;
         }
         d.clear_poll_wake();
@@ -606,7 +515,6 @@ pub fn poll_loop(d: Arc<Daemon>) {
         for (i, account) in accounts.iter().enumerate() {
             while let Some(urgent) = d.refresh.pop_pending() {
                 poll_one(&d, urgent);
-                d.refresh.finish(urgent);
                 polled_this_round.insert(urgent);
             }
             if polled_this_round.contains(account) {
@@ -619,7 +527,6 @@ pub fn poll_loop(d: Arc<Daemon>) {
                 }
                 while let Some(urgent) = d.refresh.pop_pending() {
                     poll_one(&d, urgent);
-                    d.refresh.finish(urgent);
                     polled_this_round.insert(urgent);
                 }
                 if polled_this_round.contains(account) {
@@ -628,7 +535,6 @@ pub fn poll_loop(d: Arc<Daemon>) {
             }
             d.refresh.begin_background(*account);
             poll_one(&d, *account);
-            d.refresh.finish(*account);
             polled_this_round.insert(*account);
         }
     }
@@ -982,7 +888,11 @@ mod tests {
         record(&paths, 1, Ok(Vec::new())).unwrap();
         assert_eq!(last_round_start(&paths, &[1, 3]), None);
         record(&paths, 3, Ok(Vec::new())).unwrap();
-        assert!(last_round_start(&paths, &[1, 3]).is_some());
+        let old = Timestamp::now().as_second() - 600;
+        let mut stale = load(&paths, 1).unwrap();
+        stale.polled_at = Timestamp::from_second(old).unwrap().to_string();
+        fs::write(paths.account(1).dir.join(LATEST), serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert_eq!(last_round_start(&paths, &[1, 3]), Some(old));
 
         fs::remove_dir_all(&home).unwrap();
     }

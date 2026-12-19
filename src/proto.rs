@@ -33,6 +33,9 @@ pub enum Request {
     ReleaseReservation {
         reservation_id: u64,
     },
+    Refresh {
+        account: Option<u32>,
+    },
     Status,
     Stop {
         force: bool,
@@ -53,6 +56,9 @@ pub enum Response {
         report: Box<SelectionReport>,
     },
     AcquireFailed(Box<SelectionReport>),
+    Refreshed {
+        accounts: Vec<u32>,
+    },
     Status(StatusReport),
     Stopping,
     Error {

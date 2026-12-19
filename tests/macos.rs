@@ -303,6 +303,26 @@ fn config_migration_preserves_conflicting_content_and_unexpected_links() {
 }
 
 #[test]
+fn explicit_start_restart_and_refresh() {
+    let f = Fixture::new("service");
+    let pid = |cmd| {
+        let out = f.ok(&[cmd, "--json"]);
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        value["daemon_pid"].as_u64().unwrap()
+    };
+    let first = pid("start");
+    assert_eq!(first, pid("start"));
+    assert_ne!(first, pid("restart"));
+    fs::create_dir_all(f.store(2)).unwrap();
+    fs::write(f.store(2).join("antigravity-oauth-token-unified"), []).unwrap();
+    let out = f.ok(&["refresh", "2", "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["accounts"][0]["plan"], "1x");
+    assert_eq!(value["accounts"][0]["usage"]["ok"], true);
+}
+
+#[test]
 fn agyc_starts_daemon_polls_profile_and_preserves_stdout() {
     let f = Fixture::new("auto");
     fs::create_dir_all(f.store(2)).unwrap();

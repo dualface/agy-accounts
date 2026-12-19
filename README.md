@@ -201,7 +201,8 @@ daemon: running (pid 1234, version 0.2.1 (2026-12-19 abc1234), handovers 1)
 `agy-accounts usage` 按账号列出每个模型组、每个时间窗口的剩余比例、重置时间和更新时间。
 
 - 数据由后台自动定期查询，`usage` 只读取已有记录，所以很快。
-- 只统计已经登录过的账号。
+- 用 `agy-accounts refresh` 立即刷新所有已登录账号，或用 `agy-accounts refresh 3` 仅刷新账号 3。命令等待查询结束并显示结果，支持 `--json`。有账号查询失败、超时或没有可刷新账号时返回非零退出码。
+- 只列出有登录文件的账号。登录文件比额度缓存新时，忽略旧缓存，避免切换账号后显示或使用原账号的额度。
 - 某个账号最近一次查询失败时，表格下方会写明原因，同时保留上一次成功的数据。
 - 加 `--json` 输出 JSON，方便脚本使用。
 
@@ -281,6 +282,7 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 | `agy-accounts run <N> [-- agy 参数]`                 | 手动以账号 N 运行 agy，不用软链接时使用                      |
 | `agy-accounts plan [N] [套餐] [--clear] [--json]`    | 设置、查看、清除或列出账号订阅类型                           |
 | `agy-accounts select [--model 模型] [--json]`        | 预览 `agyc` 的选号结果与排除依据（不启动、不占预留）         |
+| `agy-accounts refresh [N] [--json]` | 立即刷新全部已登录账号或指定账号的额度并显示结果 |
 | `agy-accounts usage [--json]`                        | 查看所有账号的订阅类型与剩余额度                             |
 | `agy-accounts alias [N] [名称] [--clear] [--json]`   | 设置、查看或清除账号别名；不带参数时列出全部别名             |
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |

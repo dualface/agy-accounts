@@ -218,20 +218,26 @@ impl Daemon {
     fn refresh_if_needed(&self, cfg: &PlanConfig, group: ModelGroup) -> Result<()> {
         let now = Timestamp::now();
         let stale = select::stale_accounts(&self.paths, cfg, group, now);
-        if stale.is_empty() {
-            return Ok(());
-        }
-        let completed = self.refresh.request_and_wait(
+        self.wait_for_usage(&stale)
+    }
+
+    fn wait_for_usage(&self, accounts: &[u32]) -> Result<()> {
+        self.refresh.request_and_wait(
             || self.wake_poller(),
-            &stale,
+            accounts,
             self.refresh_wait_timeout,
-        );
-        if !completed {
-            anyhow::bail!(
-                "usage refresh timed out before all candidate accounts finished refreshing"
-            );
+        )
+    }
+
+    fn refresh_usage(&self, account: Option<u32>) -> Result<Response> {
+        let mut accounts = usage::accounts(&self.paths);
+        if let Some(n) = account {
+            anyhow::ensure!(accounts.contains(&n), "agy-{n} is not logged in");
+            accounts.retain(|a| *a == n);
         }
-        Ok(())
+        anyhow::ensure!(!accounts.is_empty(), "no logged-in accounts");
+        self.wait_for_usage(&accounts)?;
+        Ok(Response::Refreshed { accounts })
     }
 
     #[cfg(target_os = "macos")]
@@ -574,6 +580,12 @@ impl Daemon {
                         .to_string(),
                 },
             ),
+            Request::Refresh { account } => {
+                let reply = self.refresh_usage(account).unwrap_or_else(|e| Response::Error {
+                    message: format!("{e:#}"),
+                });
+                proto::send(&mut writer, &reply)
+            }
             Request::Status => proto::send(&mut writer, &Response::Status(self.status())),
             Request::Stop { force } => {
                 // Serialize with registration and handover before answering.
