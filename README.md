@@ -88,11 +88,11 @@ agy-accounts link --count 5     # 建立 agy-1 .. agy-5 与 agyc
 
 ```console
 $ git log -1 --format='%cs %H' | cut -c1-18
-2026-12-14 9b88e80
+2026-12-19 abc1234
 $ agy-accounts --version
-agy-accounts 0.1.0 (2026-12-14 9b88e80)
+agy-accounts 0.2.0 (2026-12-19 abc1234)
 $ agy-accounts status
-daemon: running (pid 1234, version 0.1.0 (2026-12-14 9b88e80), handovers 1)
+daemon: running (pid 1234, version 0.2.0 (2026-12-19 abc1234), handovers 1)
 ```
 
 括号里是构建时 Git 提交的日期和提交号前 7 位。同一天有多次更新时，以提交号为准。未提交的修改不体现在版本信息里。构建时无法读取 Git 信息或后台服务仍在运行旧版时，相应命令只显示包版本号。`status --json` 的 `version` 字段仍只包含包版本号。
