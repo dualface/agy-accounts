@@ -146,8 +146,13 @@ fn helper_subcommands_dispatch_without_home_env() {
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
+    let expected = if rustix::process::getuid().as_raw() == 0 {
+        "UID 0"
+    } else {
+        "mount helper not found"
+    };
     assert!(
-        stderr.contains("mount helper not found"),
-        "expected helper lookup error without HOME, got: {stderr}"
+        stderr.contains(expected),
+        "expected {expected:?} without HOME, got: {stderr}"
     );
 }
