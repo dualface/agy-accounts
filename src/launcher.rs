@@ -28,16 +28,21 @@ pub fn connect(paths: &Paths) -> Option<UnixStream> {
     crate::daemon::same_user(&s).then_some(s)
 }
 
-pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
-    if let Some(s) = connect(paths) {
-        return Ok(s);
-    }
+pub fn check_spawn_allowed() -> Result<()> {
     if env::var_os("AGY_ACCOUNTS_NO_AUTOSTART").is_some() {
         bail!("daemon unavailable and autostart disabled");
     }
     if env::var_os(ACCOUNT_ENV).is_some() {
         bail!("daemon is not reachable and cannot be started from inside an agy-accounts session");
     }
+    Ok(())
+}
+
+pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
+    if let Some(s) = connect(paths) {
+        return Ok(s);
+    }
+    check_spawn_allowed()?;
     crate::home::validate(&paths.home)?;
     let root = crate::setup::private_root(paths)?;
     // On Darwin simultaneous first opens of daemon.log with O_CREAT can

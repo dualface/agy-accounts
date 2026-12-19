@@ -283,6 +283,8 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 | `agy-accounts usage [--json]`                        | 查看所有账号的订阅类型与剩余额度                             |
 | `agy-accounts alias [N] [名称] [--clear] [--json]`   | 设置、查看或清除账号别名；不带参数时列出全部别名             |
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |
+| `agy-accounts start [--json]` | 启动后台服务，已运行时复用现有进程 |
+| `agy-accounts restart [--force] [--json]` | 重启后台服务，未运行时直接启动。有运行中的实例时默认拒绝，强制重启会中断这些实例的共享状态处理 |
 | `agy-accounts stop [--force] [--json]`               | 停止后台服务；有 agy 在运行时需要加 `--force`                |
 | `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令，默认 3 个，默认 `~/.local/bin` |
 | `agy-accounts install-helper [--helper PATH] [--json]` | 仅 Linux，安装或更新本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |

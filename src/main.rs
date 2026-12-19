@@ -20,6 +20,7 @@ mod plan;
 mod proto;
 mod reservation;
 mod select;
+mod service;
 #[cfg(target_os = "linux")]
 mod setup;
 #[cfg(target_os = "macos")]
@@ -173,6 +174,21 @@ enum Cmd {
         after_help = STATUS_EXAMPLES
     )]
     Status {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the daemon, or reuse it if already running.
+    Start {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the daemon, or start it if stopped.
+    Restart {
+        /// Stop even with active instances. Interrupts their shared state handling.
+        #[arg(long)]
+        force: bool,
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -360,6 +376,8 @@ fn real_main() -> Result<i32> {
     match command {
         Cmd::Run { account, agy_args } => launcher::run(&paths, account, agy_args),
         Cmd::Status { json } => status(&paths, json),
+        Cmd::Start { json } => service::run(&paths, None, json),
+        Cmd::Restart { force, json } => service::run(&paths, Some(force), json),
         Cmd::Stop { force, json } => stop(&paths, force, json),
         Cmd::Link { count, dir, json } => link(&paths, count, dir, json),
         #[cfg(target_os = "linux")]
