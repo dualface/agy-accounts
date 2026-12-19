@@ -8,6 +8,7 @@ pub struct Paths {
     pub home: PathBuf,
     pub real_gemini: PathBuf,
     pub real: PathBuf,
+    #[cfg(target_os = "linux")]
     pub real_cfg: PathBuf,
     pub root: PathBuf,
     pub runtime: PathBuf,
@@ -17,10 +18,29 @@ pub struct Paths {
 pub struct AccountPaths {
     pub dir: PathBuf,
     pub store: PathBuf,
+    #[cfg(target_os = "linux")]
     pub cfg: PathBuf,
     pub mnt: PathBuf,
     pub gemini: PathBuf,
+    #[cfg(target_os = "linux")]
     pub gemini_mnt: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn check_file(path: &std::path::Path) -> Result<bool> {
+    use std::{fs, io, os::unix::fs::MetadataExt};
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            anyhow::ensure!(
+                m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw(),
+                "expected an owned regular file: {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl Paths {
@@ -32,6 +52,9 @@ impl Paths {
         let root = home.join(".agy-accounts");
         // Without a per-user runtime dir, stay inside the private account
         // root rather than a predictable /tmp path another user could squat.
+        #[cfg(target_os = "macos")]
+        let runtime = root.join("run");
+        #[cfg(target_os = "linux")]
         let runtime = match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             Some(base) => PathBuf::from(base).join("agy-accounts").join(format!(
                 "{:08x}",
@@ -42,6 +65,7 @@ impl Paths {
         Ok(Self {
             real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
+            #[cfg(target_os = "linux")]
             real_cfg: home.join(".config/antigravity"),
             root,
             runtime,
@@ -52,10 +76,18 @@ impl Paths {
     pub fn account(&self, n: u32) -> AccountPaths {
         let dir = self.root.join(n.to_string());
         AccountPaths {
+            #[cfg(target_os = "linux")]
             store: dir.join("store"),
+            #[cfg(target_os = "linux")]
             cfg: dir.join("config-antigravity"),
+            #[cfg(target_os = "linux")]
             mnt: dir.join("mnt"),
+            #[cfg(target_os = "macos")]
+            store: dir.join("gemini/antigravity-cli"),
+            #[cfg(target_os = "macos")]
+            mnt: dir.join("gemini"),
             gemini: dir.join("gemini"),
+            #[cfg(target_os = "linux")]
             gemini_mnt: dir.join("gemini-mnt"),
             dir,
         }
@@ -78,6 +110,7 @@ impl Paths {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fnv1a(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c9dc5;
     for b in bytes {

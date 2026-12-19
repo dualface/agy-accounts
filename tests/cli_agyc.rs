@@ -28,6 +28,29 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert_eq!(t1, t2);
     assert_eq!(t1, tc);
 
+    let link = || {
+        Command::new(bin)
+            .env("HOME", &home)
+            .args(["link", "--count", "2", "--dir"])
+            .arg(&link_dir)
+            .output()
+            .unwrap()
+    };
+    assert!(link().status.success());
+    fs::remove_file(link_dir.join("agy-1")).unwrap();
+    let auto = link_dir.join("agyc");
+    fs::remove_file(&auto).unwrap();
+    fs::write(&auto, "my launcher").unwrap();
+    let conflict = link();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("agyc"));
+    assert_eq!(fs::read(&auto).unwrap(), b"my launcher");
+    assert!(!link_dir.join("agy-1").is_symlink());
+    fs::remove_file(&auto).unwrap();
+    std::os::unix::fs::symlink("other-launcher", &auto).unwrap();
+    assert!(!link().status.success());
+    assert_eq!(fs::read_link(&auto).unwrap().to_str(), Some("other-launcher"));
+
     // 2) plan set / show / list / --clear / --json / unknown plan rejection.
     let out = Command::new(bin)
         .env("HOME", &home)
@@ -67,8 +90,13 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     //    and keeps legacy numeric remaining_fraction (0.0) even when cache stores null.
     for n in [1u32, 2u32] {
         let dir = home.join(format!(".agy-accounts/{n}"));
-        fs::create_dir_all(dir.join("store")).unwrap();
-        fs::write(dir.join("store/antigravity-oauth-token-unified"), "tok").unwrap();
+        let store = dir.join(if cfg!(target_os = "macos") {
+            "gemini/antigravity-cli"
+        } else {
+            "store"
+        });
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("antigravity-oauth-token-unified"), "tok").unwrap();
         let five_h_frac = if n == 1 { "0.8" } else { "null" };
         fs::write(
             dir.join("usage.json"),
@@ -136,6 +164,31 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn link_json_displays_non_utf8_paths_without_changing_the_destination() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = std::env::temp_dir().join(format!("agy-link-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let dir = home.join(std::ffi::OsStr::from_bytes(b"bin-\xff"));
+    let out = Command::new(env!("CARGO_BIN_EXE_agy-accounts"))
+        .env("HOME", &home)
+        .args(["link", "--json", "--count", "1", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for (i, name) in ["agy-1", "agyc"].iter().enumerate() {
+        let path = dir.join(name);
+        assert!(path.is_symlink());
+        assert_eq!(report["links"][i], path.display().to_string());
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn helper_subcommands_dispatch_without_home_env() {
     let bin = env!("CARGO_BIN_EXE_agy-accounts");

@@ -1,6 +1,5 @@
 //! `agy-N` and `agyc`: register with the daemon, then run agy in a private
-//! mount namespace with the account's FUSE view mounted over
-//! `~/.gemini/antigravity-cli`.
+//! Linux mount namespace or a private macOS Gemini directory.
 
 use rustix::fs::{Access, Mode, OFlags, access, openat};
 use std::env;
@@ -26,8 +25,7 @@ pub const ACCOUNT_ENV: &str = "AGY_ACCOUNT";
 /// Connect to the daemon, accepting only a peer running as this user.
 pub fn connect(paths: &Paths) -> Option<UnixStream> {
     let s = UnixStream::connect(paths.socket()).ok()?;
-    let peer = rustix::net::sockopt::socket_peercred(&s).ok()?;
-    (peer.uid == rustix::process::getuid()).then_some(s)
+    crate::daemon::same_user(&s).then_some(s)
 }
 
 pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
@@ -42,15 +40,54 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
     }
     crate::home::validate(&paths.home)?;
     let root = crate::setup::private_root(paths)?;
-    let log = File::from(openat(
-        &root,
-        "daemon.log",
-        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::RUSR | Mode::WUSR,
-    )?);
+    // On Darwin simultaneous first opens of daemon.log with O_CREAT can
+    // return ENOENT. Elect one launcher before opening any shared file. The
+    // private directory fd holds the lock until we connect or return an error.
+    #[cfg(target_os = "macos")]
+    let deadline = Instant::now() + Duration::from_secs(5);
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::fs::{FlockOperation, flock};
+        loop {
+            let locked = match flock(&root, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::AGAIN) => false,
+                Err(e) => return Err(e).context("lock daemon startup directory"),
+            };
+            // Another launcher may have finished between connect and flock.
+            if let Some(s) = connect(paths) {
+                return Ok(s);
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for daemon startup");
+            }
+            if locked {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let log = File::from(
+        openat(
+            &root,
+            "daemon.log",
+            OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .context("open daemon.log")?,
+    );
     let exe = env::current_exe().context("locate own executable")?;
+    #[cfg(target_os = "macos")]
+    let exe = exe.canonicalize().context("resolve launcher symlink")?;
     let mut cmd = Command::new(exe);
-    cmd.arg("daemon")
+    #[cfg(target_os = "macos")]
+    if env::var_os("AGY_BIN").is_some() {
+        cmd.env("AGY_BIN", agy_binary(paths)?);
+    }
+    // On macOS current_exe can retain the agy-N/agyc symlink. Never
+    // dispatch a daemon through the launcher's argv[0] a second time.
+    cmd.arg0("agy-accounts")
+        .arg("daemon")
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_TTY")
@@ -65,6 +102,7 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
         });
     }
     cmd.spawn().context("start daemon")?;
+    #[cfg(target_os = "linux")]
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some(s) = connect(paths) {
@@ -125,9 +163,47 @@ fn resolve_agy_binary(
 pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
     let agy_bin = env::var_os("AGY_BIN");
     let path_env = env::var_os("PATH");
-    resolve_agy_binary(agy_bin.as_deref(), path_env.as_deref(), &paths.home)
+    let agy = resolve_agy_binary(agy_bin.as_deref(), path_env.as_deref(), &paths.home)?;
+    std::path::absolute(&agy).context("resolve agy path")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Backend<'a> {
+    #[cfg(any(test, target_os = "linux"))]
+    Helper(&'a str),
+    #[cfg(target_os = "macos")]
+    Profile(&'a Paths),
+}
+
+impl Backend<'_> {
+    fn describe(self) -> String {
+        match self {
+            #[cfg(any(test, target_os = "linux"))]
+            Self::Helper(path) => {
+                format!("start {path} (run agy-accounts install-helper or make install)")
+            }
+            #[cfg(target_os = "macos")]
+            Self::Profile(_) => "start agy with the account's Gemini directory".into(),
+        }
+    }
+
+    fn command(self, account: u32, agy: &Path) -> Command {
+        match self {
+            #[cfg(any(test, target_os = "linux"))]
+            Self::Helper(helper) => {
+                let mut cmd = Command::new(helper);
+                cmd.arg(account.to_string())
+                    .arg(std::process::id().to_string())
+                    .arg(agy);
+                cmd
+            }
+            #[cfg(target_os = "macos")]
+            Self::Profile(paths) => crate::setup::command(agy, &paths.account(account).gemini),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn mount_helper_path() -> String {
     format!(
         "/usr/local/libexec/agy-mount-{}",
@@ -152,19 +228,16 @@ fn trusted_workspaces(cwd: &Path) -> Vec<String> {
     v
 }
 
-fn build_helper_command(
-    helper: &str,
+fn build_command(
+    backend: Backend<'_>,
     account: u32,
     agy: &Path,
     cwd: &Path,
     agy_args: &[OsString],
 ) -> Command {
-    let mut cmd = Command::new(helper);
+    let mut cmd = backend.command(account, agy);
     let trust = serde_json::json!({ "trustedWorkspaces": trusted_workspaces(cwd) }).to_string();
     cmd.env(ACCOUNT_ENV, account.to_string())
-        .arg(account.to_string())
-        .arg(std::process::id().to_string())
-        .arg(agy)
         .arg("--dangerously-skip-permissions")
         .arg("--settings")
         .arg(trust)
@@ -193,22 +266,27 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
     crate::home::validate(&paths.home)?;
     crate::setup::preflight(paths, account)?;
     let agy = agy_binary(paths)?;
-    run_with_helper(paths, account, agy_args, &mount_helper_path(), &agy)
+    #[cfg(target_os = "linux")]
+    let backend = Backend::Helper(&mount_helper_path());
+    #[cfg(target_os = "macos")]
+    let backend = {
+        crate::setup::check_cli(paths, &agy, &agy_args)?;
+        Backend::Profile(paths)
+    };
+    run_with_backend(paths, account, agy_args, backend, &agy)
 }
 
-pub(crate) fn run_with_helper(
+pub(crate) fn run_with_backend(
     paths: &Paths,
     account: u32,
     agy_args: Vec<OsString>,
-    helper: &str,
+    backend: Backend<'_>,
     agy: &Path,
 ) -> Result<i32> {
     let cwd = env::current_dir().context("current directory")?;
     let (writer, reader) = register(paths, account, &cwd)?;
-    let mut cmd = build_helper_command(helper, account, agy, &cwd, &agy_args);
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("start {helper} (run agy-accounts install-helper or make install)"))?;
+    let mut cmd = build_command(backend, account, agy, &cwd, &agy_args);
+    let child = cmd.spawn().with_context(|| backend.describe())?;
     let code = wait_for_child(child)?;
     drop(writer);
     drop(reader);
@@ -224,21 +302,31 @@ pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
     }
     crate::home::validate(&paths.home)?;
     let agy = agy_binary(paths)?;
+    #[cfg(target_os = "linux")]
     let helper = mount_helper_path();
-    ensure_executable(
-        Path::new(&helper),
-        "mount helper (run agy-accounts install-helper or make install)",
-    )?;
+    #[cfg(target_os = "linux")]
+    let backend = {
+        ensure_executable(
+            Path::new(&helper),
+            "mount helper (run agy-accounts install-helper or make install)",
+        )?;
+        Backend::Helper(&helper)
+    };
+    #[cfg(target_os = "macos")]
+    let backend = {
+        crate::setup::check_cli(paths, &agy, &agy_args)?;
+        Backend::Profile(paths)
+    };
     let interactive = select::is_interactive(
         &agy_args,
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     );
     let mut stderr = std::io::stderr();
-    run_auto_with_helper(
+    run_auto_with_backend(
         paths,
         agy_args,
-        &helper,
+        backend,
         &agy,
         true,
         interactive,
@@ -246,10 +334,10 @@ pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
     )
 }
 
-pub(crate) fn run_auto_with_helper<W: std::io::Write>(
+pub(crate) fn run_auto_with_backend<W: std::io::Write>(
     paths: &Paths,
     agy_args: Vec<OsString>,
-    helper: &str,
+    backend: Backend<'_>,
     agy: &Path,
     run_preflight: bool,
     interactive: bool,
@@ -279,17 +367,11 @@ pub(crate) fn run_auto_with_helper<W: std::io::Write>(
         drop(reader);
         return Err(e);
     }
-    let mut cmd = build_helper_command(helper, acquired.account, agy, &cwd, &agy_args);
-    if interactive
-        && Path::new(helper).is_file()
-        && let Some(line) = select::format_launch_line(&acquired.report)
-    {
+    let mut cmd = build_command(backend, acquired.account, agy, &cwd, &agy_args);
+    if interactive && let Some(line) = select::format_launch_line(&acquired.report) {
         let _ = writeln!(err_out, "{line}");
     }
-    let child = match cmd
-        .spawn()
-        .with_context(|| format!("start {helper} (run agy-accounts install-helper or make install)"))
-    {
+    let child = match cmd.spawn().with_context(|| backend.describe()) {
         Ok(c) => c,
         Err(e) => {
             let _ = proto::send(

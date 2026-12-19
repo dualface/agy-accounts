@@ -476,6 +476,7 @@ mod tests {
         let paths = Paths {
             real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
+            #[cfg(target_os = "linux")]
             real_cfg: home.join(".config/antigravity"),
             root: home.join(".agy-accounts"),
             runtime: home.join("run"),

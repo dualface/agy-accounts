@@ -87,6 +87,7 @@ mod tests {
         Paths {
             real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
+            #[cfg(target_os = "linux")]
             real_cfg: home.join(".config/antigravity"),
             runtime: root.join("run"),
             root,

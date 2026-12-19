@@ -30,7 +30,7 @@ fn version_identifies_the_checked_out_commit() {
 
 #[test]
 fn status_uses_the_daemons_version_and_preserves_json() {
-    let home = std::env::temp_dir().join(format!("agy-version-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("v{}", std::process::id()));
     fs::create_dir(&home).unwrap();
     let runtime = home.join(".agy-accounts/run");
     fs::create_dir_all(&runtime).unwrap();

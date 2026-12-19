@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use std::io::BufReader;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -18,6 +21,7 @@ use jiff::Timestamp;
 
 use crate::alias;
 use crate::daemon::{Daemon, TestPoller};
+#[cfg(target_os = "linux")]
 use crate::handover;
 use crate::launcher::{self, AcquireOutcome};
 use crate::model::{ModelGroup, ResolvedModel};
@@ -32,15 +36,17 @@ static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_paths(tag: &str) -> Paths {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let home = std::env::temp_dir().join(format!("agyc-it-{tag}-{}-{seq}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("agyc-{:.3}-{}-{seq}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&home);
     let root = home.join(".agy-accounts");
-    let runtime = root.join("run");
+    // Darwin's long temporary directory leaves little room in sockaddr_un.
+    let runtime = home.join("r");
     fs::create_dir_all(&runtime).unwrap();
     fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     Paths {
         real_gemini: home.join(".gemini"),
         real: home.join(".gemini/antigravity-cli"),
+        #[cfg(target_os = "linux")]
         real_cfg: home.join(".config/antigravity"),
         root,
         runtime,
@@ -150,15 +156,19 @@ impl TestDaemon {
         let sock = paths.socket();
         let _ = fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
+        #[cfg(target_os = "linux")]
         let lock = File::create(paths.lock()).unwrap();
         let daemon = Arc::new(Daemon {
             shared: Arc::new(Shared::new(paths.real.clone())),
             paths: paths.clone(),
+            #[cfg(target_os = "linux")]
             gate: Arc::new(RwLock::new(())),
             mounts: Mutex::new(HashMap::new()),
             setup_lock: Mutex::new(()),
             conns: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
             listener_fd: listener.as_raw_fd(),
+            #[cfg(target_os = "linux")]
             lock_fd: OwnedFd::from(lock),
             handovers: 0,
             wake: (Mutex::new(false), Condvar::new()),
@@ -189,6 +199,35 @@ impl TestDaemon {
         let poll_d = Arc::clone(&daemon);
         thread::spawn(move || usage::poll_loop(poll_d));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn linked_account_cannot_redirect_a_usage_poll_or_its_failure_record() {
+    let paths = temp_paths("unsafe");
+    mark_logged_in(&paths, 1);
+    let account = paths.account(1).dir;
+    let moved = paths.home.join("other");
+    fs::rename(&account, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &account).unwrap();
+    let files = ["usage-poll.log", "usage.json", "usage-history.jsonl"];
+    for name in files {
+        fs::write(moved.join(name), "untouched").unwrap();
+    }
+    assert!(usage::accounts(&paths).is_empty());
+    let td = TestDaemon::start(
+        paths,
+        None,
+        ReservationBook::default().snapshot_for_handover(),
+        Duration::from_secs(2),
+    );
+    let result = td.daemon.run_usage_poll(1);
+    assert!(result.is_err());
+    assert!(usage::publish_poll_result(&td.daemon, 1, &Default::default(), result).is_err());
+    for name in files {
+        assert_eq!(fs::read(moved.join(name)).unwrap(), b"untouched");
+    }
+    fs::remove_dir_all(td.paths.home).unwrap();
 }
 
 fn resolved(model: &str, group: ModelGroup) -> ResolvedModel {
@@ -322,10 +361,10 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     // 0) Missing or non-executable agy binary fails BEFORE acquiring any reservation.
     let missing_agy = bin_dir.join("missing-agy");
     let mut err_buf = Vec::new();
-    let res = launcher::run_auto_with_helper(
+    let res = launcher::run_auto_with_backend(
         &paths,
         vec![OsString::from("-c")],
-        fake_helper.to_str().unwrap(),
+        launcher::Backend::Helper(fake_helper.to_str().unwrap()),
         &missing_agy,
         false,
         true,
@@ -337,10 +376,10 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     // 1) Helper spawn failure releases reservation immediately.
     let missing_helper = paths.home.join("does-not-exist-helper");
     let mut err_buf = Vec::new();
-    let res = launcher::run_auto_with_helper(
+    let res = launcher::run_auto_with_backend(
         &paths,
         vec![OsString::from("-c")],
-        missing_helper.to_str().unwrap(),
+        launcher::Backend::Helper(missing_helper.to_str().unwrap()),
         &fake_agy,
         false,
         true,
@@ -353,7 +392,7 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
 
     // 2) Non-interactive launch succeeds cleanly, forwards args, retains reservation on exit.
     let mut err_buf = Vec::new();
-    let code = launcher::run_auto_with_helper(
+    let code = launcher::run_auto_with_backend(
         &paths,
         vec![
             OsString::from("-p"),
@@ -363,7 +402,7 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
             OsString::from("--model"),
             OsString::from("gemini-4-neon-high"),
         ],
-        fake_helper.to_str().unwrap(),
+        launcher::Backend::Helper(fake_helper.to_str().unwrap()),
         &fake_agy,
         false,
         false,
@@ -380,10 +419,10 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
 
     assert_eq!(td.daemon.reservations.lock().unwrap().len(), 1);
     let mut err_buf2 = Vec::new();
-    let code2 = launcher::run_auto_with_helper(
+    let code2 = launcher::run_auto_with_backend(
         &paths,
         vec![OsString::from("-c")],
-        fake_helper.to_str().unwrap(),
+        launcher::Backend::Helper(fake_helper.to_str().unwrap()),
         &fake_agy,
         false,
         true,
@@ -400,10 +439,10 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     write_executable(&exit42_agy, "#!/bin/sh\nexit 42\n");
     write_usage(&paths, &fresh_record(1, full_groups(0.5, 0.5, 0.5, 0.5)));
     let mut interactive_err = Vec::new();
-    let code3 = launcher::run_auto_with_helper(
+    let code3 = launcher::run_auto_with_backend(
         &paths,
         vec![OsString::from("-c")],
-        fake_helper.to_str().unwrap(),
+        launcher::Backend::Helper(fake_helper.to_str().unwrap()),
         &exit42_agy,
         false,
         true,
@@ -420,11 +459,11 @@ fn launch_failure_releases_reservation_and_normal_exit_retains_it() {
     // 4) Manual `run` (agy-N) works on an unconfigured account with 0% quota.
     mark_logged_in(&paths, 2);
     write_usage(&paths, &fresh_record(2, full_groups(0.0, 0.0, 0.0, 0.0)));
-    let manual_code = launcher::run_with_helper(
+    let manual_code = launcher::run_with_backend(
         &paths,
         2,
         vec![OsString::from("-c")],
-        fake_helper.to_str().unwrap(),
+        launcher::Backend::Helper(fake_helper.to_str().unwrap()),
         &exit42_agy,
     )
     .unwrap();
@@ -708,6 +747,7 @@ fn invalid_missing_and_out_of_range_fractions_never_clear_reservations_or_alloca
     fs::remove_dir_all(&paths.home).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn production_handover_preserves_reservations_and_resumed_conn_controls() {
     let paths = temp_paths("prod-handover");

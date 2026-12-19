@@ -37,11 +37,9 @@ const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
 const LATEST: &str = "usage.json";
 const HISTORY: &str = "usage-history.jsonl";
 const POLL_LOG: &str = "usage-poll.log";
+#[cfg(target_os = "linux")]
 const SELF_EXE: &str = "/proc/self/exe";
-pub const OAUTH_TOKEN_FILES: [&str; 2] = [
-    "antigravity-oauth-token",
-    "antigravity-oauth-token-unified",
-];
+pub const OAUTH_TOKEN_FILES: [&str; 2] = ["antigravity-oauth-token", UNIFIED_TOKEN_FILE];
 pub const UNIFIED_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
 pub const UNIFIED_SESSION_FILE: &str = "antigravity-unified-session";
 
@@ -81,6 +79,26 @@ pub fn has_oauth_token(store: &Path) -> bool {
         .any(|name| store.join(name).is_file())
 }
 
+// Discovery must be read-only. Validate again at both writes, since a poll
+// can run for up to 90 seconds and its child may fail the launch preflight.
+#[cfg(target_os = "macos")]
+fn check_poll_paths(paths: &Paths, account: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ap = paths.account(account);
+    for dir in [&paths.root, &ap.dir] {
+        let meta = fs::symlink_metadata(dir)?;
+        anyhow::ensure!(
+            meta.is_dir() && meta.uid() == rustix::process::getuid().as_raw(),
+            "invalid account directory: {}",
+            dir.display()
+        );
+    }
+    for file in [LATEST, HISTORY, POLL_LOG] {
+        crate::paths::check_file(&ap.dir.join(file))?;
+    }
+    Ok(())
+}
+
 /// Accounts that have logged in at least once.
 pub fn accounts(paths: &Paths) -> Vec<u32> {
     let mut v: Vec<u32> = fs::read_dir(&paths.root)
@@ -88,7 +106,15 @@ pub fn accounts(paths: &Paths) -> Vec<u32> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|n| *n > 0 && has_oauth_token(&paths.account(*n).store))
+        .filter(|n| *n > 0)
+        .filter(|n| {
+            #[cfg(target_os = "macos")]
+            if let Err(e) = check_poll_paths(paths, *n) {
+                log!("account {n}: skipping unsafe usage path: {e:#}");
+                return false;
+            }
+            has_oauth_token(&paths.account(*n).store)
+        })
         .collect();
     v.sort_unstable();
     v
@@ -145,11 +171,15 @@ fn first_error_line(s: &str) -> String {
 
 /// Command that runs one usage poll for `account` through the CLI.
 ///
-/// It executes /proc/self/exe: the daemon's own image stays executable there
-/// after an upgrade deletes its file, and the poll then speaks the daemon's
-/// protocol.
-fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Command {
-    let mut child = Command::new(SELF_EXE);
+/// On Linux it executes /proc/self/exe: the daemon's own image stays
+/// executable there after an upgrade deletes its file, and the poll then
+/// speaks the daemon's protocol.
+fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Result<Command> {
+    #[cfg(target_os = "linux")]
+    let exe = std::path::PathBuf::from(SELF_EXE);
+    #[cfg(target_os = "macos")]
+    let exe = std::env::current_exe()?;
+    let mut child = Command::new(exe);
     child
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_CONNECTION")
@@ -164,15 +194,17 @@ fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    child
+    Ok(child)
 }
 
 pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     let paths = &d.paths;
     let dir = paths.account(account).dir;
+    #[cfg(target_os = "macos")]
+    check_poll_paths(paths, account)?;
     let poll_log = dir.join(POLL_LOG);
     let _ = fs::remove_file(&poll_log);
-    let mut child = poll_command(account, &poll_log, &paths.home);
+    let mut child = poll_command(account, &poll_log, &paths.home)?;
     let mut child = {
         let _spawn = d.spawn_lock.read().unwrap();
         child.spawn().context("start usage poll")?
@@ -215,6 +247,8 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
 }
 
 pub fn load(paths: &Paths, account: u32) -> Option<Record> {
+    #[cfg(target_os = "macos")]
+    check_poll_paths(paths, account).ok()?;
     let bytes = fs::read(paths.account(account).dir.join(LATEST)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -291,6 +325,8 @@ pub(crate) fn publish_poll_result(
     result: Result<Vec<Group>>,
 ) -> Result<()> {
     let now = Timestamp::now().to_string();
+    #[cfg(target_os = "macos")]
+    check_poll_paths(&d.paths, account)?;
     let (rec, covered) = match result {
         Ok(groups) => {
             let covered = ModelGroup::covered_groups(&groups);
@@ -322,6 +358,7 @@ pub(crate) fn publish_poll_result(
         }
     };
     let dir = d.paths.account(account).dir;
+    #[cfg(target_os = "linux")]
     fs::create_dir_all(&dir)?;
     let latest_bytes = serde_json::to_vec_pretty(&rec)?;
     {
@@ -504,6 +541,7 @@ fn next_round(now: i64, last_start: Option<i64>, active: impl FnOnce() -> bool) 
 }
 
 /// True when any process runs the agy binary.
+#[cfg(target_os = "linux")]
 fn agy_running(paths: &Paths) -> bool {
     let Ok(agy) = crate::launcher::agy_binary(paths) else {
         return false;
@@ -547,7 +585,10 @@ pub fn poll_loop(d: Arc<Daemon>) {
         }
         let now = Timestamp::now().as_second();
         let last = last_round_start(&d.paths, &accounts);
+        #[cfg(target_os = "linux")]
         let active = || d.shared.total_instances() > 0 || agy_running(&d.paths);
+        #[cfg(target_os = "macos")]
+        let active = || d.shared.total_instances() > 0;
         if let Next::Wait(secs) = next_round(now, last, active) {
             d.wait_poll_wake(Duration::from_secs(secs as u64));
             continue;
@@ -737,13 +778,15 @@ mod tests {
         {"name":"Claude and GPT models","buckets":[
             {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}"#;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn poll_command_runs_own_image_not_a_disk_path() {
         let cmd = poll_command(
             3,
             Path::new("/h/.agy-accounts/3/usage-poll.log"),
             Path::new("/h"),
-        );
+        )
+        .unwrap();
         // A literal, so a change of SELF_EXE to a disk path fails here.
         assert_eq!(cmd.get_program(), "/proc/self/exe");
         let args: Vec<_> = cmd.get_args().collect();
@@ -762,11 +805,13 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/h")));
     }
 
+    #[cfg(target_os = "linux")]
     const DELETED_IMAGE_ENV: &str = "AGY_ACCOUNTS_TEST_DELETED_IMAGE";
 
     /// Run a copy of this test binary that deletes its own file and then
     /// spawns the production poll command, as a daemon does after Homebrew
     /// cleaned up its keg.
+    #[cfg(target_os = "linux")]
     #[test]
     fn poll_command_spawns_after_own_image_is_deleted() {
         // The child's poll re-runs this binary with filters such as "usage",
@@ -797,6 +842,7 @@ mod tests {
     }
 
     /// Child half of `poll_command_spawns_after_own_image_is_deleted`.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "run only by poll_command_spawns_after_own_image_is_deleted"]
     fn deleted_image_child() {
@@ -813,6 +859,7 @@ mod tests {
         );
         let dir = image.parent().unwrap();
         let status = poll_command(3, &dir.join("poll.log"), dir)
+            .unwrap()
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -873,6 +920,7 @@ mod tests {
         assert_eq!(next_round(1900, Some(1000), || false), Next::Poll);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn detects_running_agy_binary() {
         let dir = std::env::temp_dir().join(format!("agy-accounts-test-{}", std::process::id()));
@@ -907,6 +955,7 @@ mod tests {
         let paths = Paths {
             real_gemini: home.join(".gemini"),
             real: home.join(".gemini/antigravity-cli"),
+            #[cfg(target_os = "linux")]
             real_cfg: home.join(".config/antigravity"),
             root: home.join(".agy-accounts"),
             runtime: home.join("run"),

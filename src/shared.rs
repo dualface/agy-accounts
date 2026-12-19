@@ -10,10 +10,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 use crate::log;
+#[cfg(target_os = "linux")]
 use crate::merge::{merge_json, merge_lines};
 use crate::proto::InstanceStatus;
 
+#[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,12 +31,14 @@ pub const SHARED_FILES: [(&str, Kind); 3] = [
     ("history.jsonl", Kind::Lines),
 ];
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {
     pub account: u32,
     pub instance: Option<u64>,
 }
 
+#[cfg(target_os = "linux")]
 pub fn shared_kind(name: &str) -> Option<(&'static str, Kind)> {
     SHARED_FILES.iter().find(|(n, _)| *n == name).copied()
 }
@@ -44,6 +49,7 @@ struct Instance {
     pid: u32,
     cwd: String,
     started_unix: u64,
+    #[cfg(target_os = "linux")]
     bases: HashMap<&'static str, Vec<u8>>,
 }
 
@@ -52,15 +58,19 @@ struct Registry {
     next_id: u64,
     instances: HashMap<u64, Instance>,
     pid_cache: HashMap<u32, Option<u64>>,
+    #[cfg(target_os = "linux")]
     fallback: HashMap<(u32, &'static str), Vec<u8>>,
 }
 
 pub struct Shared {
+    #[cfg(target_os = "linux")]
     real: PathBuf,
     registry: Mutex<Registry>,
+    #[cfg(target_os = "linux")]
     write_lock: Mutex<()>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct InstanceSnap {
     pub id: u64,
@@ -71,6 +81,7 @@ pub struct InstanceSnap {
     pub bases: Vec<(String, Vec<u8>)>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegistrySnap {
     pub next_id: u64,
@@ -78,10 +89,12 @@ pub struct RegistrySnap {
     pub fallback: Vec<(u32, String, Vec<u8>)>,
 }
 
+#[cfg(target_os = "linux")]
 fn static_name(name: &str) -> Option<&'static str> {
     shared_kind(name).map(|(n, _)| n)
 }
 
+#[cfg(target_os = "linux")]
 impl Shared {
     pub fn snapshot(&self) -> RegistrySnap {
         let reg = self.registry.lock().unwrap();
@@ -144,11 +157,15 @@ impl Shared {
             write_lock: Mutex::new(()),
         }
     }
+}
 
-    pub fn new(real: PathBuf) -> Self {
+impl Shared {
+    pub fn new(_real: PathBuf) -> Self {
         Self {
-            real,
+            #[cfg(target_os = "linux")]
+            real: _real,
             registry: Mutex::new(Registry::default()),
+            #[cfg(target_os = "linux")]
             write_lock: Mutex::new(()),
         }
     }
@@ -168,6 +185,7 @@ impl Shared {
                 pid,
                 cwd,
                 started_unix,
+                #[cfg(target_os = "linux")]
                 bases: HashMap::new(),
             },
         );
@@ -226,7 +244,10 @@ impl Shared {
         v.dedup();
         v
     }
+}
 
+#[cfg(target_os = "linux")]
+impl Shared {
     fn attribute(reg: &mut Registry, account: u32, pid: u32) -> Option<u64> {
         if let Some(hit) = reg.pid_cache.get(&pid) {
             return *hit;
@@ -363,6 +384,7 @@ impl Shared {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn parent_pid(pid: u32) -> Option<u32> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &stat[stat.rfind(')')? + 2..];
