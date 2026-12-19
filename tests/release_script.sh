@@ -70,6 +70,7 @@ sed -i "s|REALCARGO|$(command -v cargo)|" "$T/failcargo"
 mkdir -p "$T/failbin" && cp "$T/failcargo" "$T/failbin/cargo" && chmod +x "$T/failbin/cargo"
 # Skips test and clippy, for the cases that fail after them; metadata stays real.
 mkdir -p "$T/passbin"
+# shellcheck disable=SC2016 # expands when the fake runs
 printf '#!/usr/bin/env bash
 case "$1" in test | clippy) exit 0 ;; esac
 exec %s "$@"
