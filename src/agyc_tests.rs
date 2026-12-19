@@ -201,6 +201,35 @@ impl TestDaemon {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn linked_account_cannot_redirect_a_usage_poll_or_its_failure_record() {
+    let paths = temp_paths("unsafe");
+    mark_logged_in(&paths, 1);
+    let account = paths.account(1).dir;
+    let moved = paths.home.join("other");
+    fs::rename(&account, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &account).unwrap();
+    let files = ["usage-poll.log", "usage.json", "usage-history.jsonl"];
+    for name in files {
+        fs::write(moved.join(name), "untouched").unwrap();
+    }
+    assert!(usage::accounts(&paths).is_empty());
+    let td = TestDaemon::start(
+        paths,
+        None,
+        ReservationBook::default().snapshot_for_handover(),
+        Duration::from_secs(2),
+    );
+    let result = td.daemon.run_usage_poll(1);
+    assert!(result.is_err());
+    assert!(usage::publish_poll_result(&td.daemon, 1, &Default::default(), result).is_err());
+    for name in files {
+        assert_eq!(fs::read(moved.join(name)).unwrap(), b"untouched");
+    }
+    fs::remove_dir_all(td.paths.home).unwrap();
+}
+
 fn resolved(model: &str, group: ModelGroup) -> ResolvedModel {
     ResolvedModel {
         model: model.into(),

@@ -476,22 +476,25 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
     let dir = dir.unwrap_or_else(|| paths.home.join(".local/bin"));
     let exe = env::current_exe()?.canonicalize()?;
     std::fs::create_dir_all(&dir)?;
-    let mut links = Vec::new();
-    for n in 1..=count {
-        let link = dir.join(format!("agy-{n}"));
-        if link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&link).with_context(|| format!("replace {}", link.display()))?;
+    let links: Vec<_> = (1..=count)
+        .map(|n| dir.join(format!("agy-{n}")))
+        .chain(std::iter::once(dir.join("agyc")))
+        .collect();
+    // Check every destination before creating any links. Never unlink an
+    // existing command, even if it changes after this check.
+    let mut missing = Vec::new();
+    for link in &links {
+        match std::fs::symlink_metadata(link) {
+            Ok(m) if m.is_symlink() && link.canonicalize().as_ref().ok() == Some(&exe) => (),
+            Ok(_) => bail!("refusing to replace existing command {}", link.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(link),
+            Err(e) => return Err(e).with_context(|| format!("check {}", link.display())),
         }
-        std::os::unix::fs::symlink(&exe, &link)?;
-        links.push(link.display().to_string());
     }
-    let auto_link = dir.join("agyc");
-    if auto_link.symlink_metadata().is_ok() {
-        std::fs::remove_file(&auto_link)
-            .with_context(|| format!("replace {}", auto_link.display()))?;
+    for link in missing {
+        std::os::unix::fs::symlink(&exe, link)
+            .with_context(|| format!("link {}", link.display()))?;
     }
-    std::os::unix::fs::symlink(&exe, &auto_link)?;
-    links.push(auto_link.display().to_string());
     if as_json {
         println!(
             "{}",
@@ -499,7 +502,7 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
         );
     } else {
         for l in &links {
-            println!("{l} -> {}", exe.display());
+            println!("{} -> {}", l.display(), exe.display());
         }
     }
     Ok(0)

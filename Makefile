@@ -35,7 +35,7 @@ install-helper uninstall-helper:
 endif
 
 install:
-	cargo install --path . --bin agy-accounts --locked --force --root "$(PREFIX)"
+	cargo install --path . --bin agy-accounts --locked $(if $(filter Linux,$(OS)),--force) --root "$(PREFIX)"
 	"$(PREFIX)/bin/agy-accounts" link --count $(ACCOUNTS) --dir "$(PREFIX)/bin"
 ifeq ($(OS),Linux)
 	$(MAKE) install-helper

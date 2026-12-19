@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::merge::{merge_json, merge_lines};
-use crate::paths::Paths;
+use crate::paths::{Paths, check_file};
 use crate::shared::{Kind, SHARED_FILES, write_atomic};
 use crate::usage::{OAUTH_TOKEN_FILES, UNIFIED_SESSION_FILE};
 
@@ -59,21 +59,6 @@ pub fn runtime(paths: &Paths) -> Result<()> {
     private_root(paths)?;
     directory(&paths.runtime, true)?;
     Ok(())
-}
-
-fn check_file(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(m) => {
-            ensure!(
-                m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw(),
-                "expected an owned regular file: {}",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 pub fn preflight(paths: &Paths, n: u32) -> Result<()> {
@@ -162,43 +147,52 @@ pub fn prepare(paths: &Paths, n: u32, idle: bool) -> Result<()> {
 // active profile from a host copy: the client may still be writing to it.
 pub fn flush(paths: &Paths, n: u32) -> Result<()> {
     let ap = paths.account(n);
+    let mut errors = Vec::new();
     for (name, kind) in SHARED_FILES {
-        let local = ap.store.join(name);
-        if !check_file(&local)? {
-            continue;
+        if let Err(e) = flush_file(&ap, &paths.real, name, kind) {
+            errors.push(format!("{name}: {e:#}"));
         }
-        let snapshot = ap.dir.join("base").join(name);
-        let new = fs::read(&local)?;
-        let base = if check_file(&snapshot)? {
-            fs::read(&snapshot)?
-        } else {
-            Vec::new()
-        };
-        if new == base {
-            continue;
-        }
-        let dst = paths.real.join(name);
-        let current = if check_file(&dst)? {
-            fs::read(&dst)?
-        } else {
-            Vec::new()
-        };
-        let merged = match kind {
-            Kind::Json => {
-                ensure!(
-                    !new.iter().all(u8::is_ascii_whitespace),
-                    "incomplete profile {name}"
-                );
-                merge_json(&current, Some(&base), &new)
-                    .with_context(|| format!("cannot merge {name}"))?
-            }
-            Kind::Lines => merge_lines(&current, Some(&base), &new),
-        };
-        if let Some(bytes) = merged {
-            write_atomic(&dst, &bytes)?;
-        }
-        write_atomic(&snapshot, &new)?;
     }
+    ensure!(errors.is_empty(), "{}", errors.join(", "));
+    Ok(())
+}
+
+fn flush_file(ap: &crate::paths::AccountPaths, real: &Path, name: &str, kind: Kind) -> Result<()> {
+    let local = ap.store.join(name);
+    if !check_file(&local)? {
+        return Ok(());
+    }
+    let snapshot = ap.dir.join("base").join(name);
+    let new = fs::read(&local)?;
+    let base = if check_file(&snapshot)? {
+        fs::read(&snapshot)?
+    } else {
+        Vec::new()
+    };
+    if new == base {
+        return Ok(());
+    }
+    let dst = real.join(name);
+    let current = if check_file(&dst)? {
+        fs::read(&dst)?
+    } else {
+        Vec::new()
+    };
+    let merged = match kind {
+        Kind::Json => {
+            ensure!(
+                !new.iter().all(u8::is_ascii_whitespace),
+                "incomplete profile {name}"
+            );
+            merge_json(&current, Some(&base), &new)
+                .with_context(|| format!("cannot merge {name}"))?
+        }
+        Kind::Lines => merge_lines(&current, Some(&base), &new),
+    };
+    if let Some(bytes) = merged {
+        write_atomic(&dst, &bytes)?;
+    }
+    write_atomic(&snapshot, &new)?;
     Ok(())
 }
 

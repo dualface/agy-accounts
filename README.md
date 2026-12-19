@@ -73,6 +73,8 @@ agy-1 login --status
 agy-2 login --status
 ```
 
+安装前请先检查目标目录。已有的同名脚本或指向其他程序的链接会阻止创建命令，请自行备份并移走冲突项后重试。指向当前程序的链接会保留。
+
 发布包含 macOS 的版本后，Apple Silicon 和 Intel 用户也可以用 `brew install dualface/tap/agy-accounts` 安装。
 
 - **登录与兼容性**。以 agy 1.6.1 为验证基线。启动器为每个账号指定 `--gemini_dir ~/.agy-accounts/<N>/gemini`，设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，保留调用者的 `HOME`。凭据以文件形式保存在当前用户的私有目录中。同一系统用户仍能访问其他账号的文件。请勿分享或同步整个 `~/.agy-accounts` 目录。

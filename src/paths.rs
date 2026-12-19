@@ -26,6 +26,23 @@ pub struct AccountPaths {
     pub gemini_mnt: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn check_file(path: &std::path::Path) -> Result<bool> {
+    use std::{fs, io, os::unix::fs::MetadataExt};
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            anyhow::ensure!(
+                m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw(),
+                "expected an owned regular file: {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Paths {
     pub fn from_env() -> Result<Self> {
         let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);

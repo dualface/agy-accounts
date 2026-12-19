@@ -214,9 +214,14 @@ fn restart_recovers_pending_edits_and_preserves_malformed_files() {
         json!({"a":2,"b":2})
     );
     assert_eq!(merged, fs::read(&profile).unwrap());
+    let base = f.0.join(".agy-accounts/1/base/settings.json");
+    let before = fs::read(&base).unwrap();
     fs::write(&profile, "{").unwrap();
+    fs::write(f.store(1).join("history.jsonl"), "pending\n").unwrap();
     let out = f.entry("agy-1").args(["-p", "must fail"]).output().unwrap();
     assert!(!out.status.success());
     assert_eq!(fs::read(&host).unwrap(), merged);
     assert_eq!(fs::read(&profile).unwrap(), b"{");
+    assert_eq!(fs::read(&base).unwrap(), before);
+    assert_eq!(fs::read(shared.join("history.jsonl")).unwrap(), b"pending\n");
 }

@@ -77,6 +77,26 @@ pub fn has_oauth_token(store: &Path) -> bool {
         .any(|name| store.join(name).is_file())
 }
 
+// Discovery must be read-only. Validate again at both writes, since a poll
+// can run for up to 90 seconds and its child may fail the launch preflight.
+#[cfg(target_os = "macos")]
+fn check_poll_paths(paths: &Paths, account: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ap = paths.account(account);
+    for dir in [&paths.root, &ap.dir] {
+        let meta = fs::symlink_metadata(dir)?;
+        anyhow::ensure!(
+            meta.is_dir() && meta.uid() == rustix::process::getuid().as_raw(),
+            "invalid account directory: {}",
+            dir.display()
+        );
+    }
+    for file in [LATEST, HISTORY, POLL_LOG] {
+        crate::paths::check_file(&ap.dir.join(file))?;
+    }
+    Ok(())
+}
+
 /// Accounts that have logged in at least once.
 pub fn accounts(paths: &Paths) -> Vec<u32> {
     let mut v: Vec<u32> = fs::read_dir(&paths.root)
@@ -84,7 +104,15 @@ pub fn accounts(paths: &Paths) -> Vec<u32> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|n| *n > 0 && has_oauth_token(&paths.account(*n).store))
+        .filter(|n| *n > 0)
+        .filter(|n| {
+            #[cfg(target_os = "macos")]
+            if let Err(e) = check_poll_paths(paths, *n) {
+                log!("account {n}: skipping unsafe usage path: {e:#}");
+                return false;
+            }
+            has_oauth_token(&paths.account(*n).store)
+        })
         .collect();
     v.sort_unstable();
     v
@@ -146,6 +174,8 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
     #[cfg(target_os = "macos")]
     let exe = std::env::current_exe()?;
     let dir = paths.account(account).dir;
+    #[cfg(target_os = "macos")]
+    check_poll_paths(paths, account)?;
     let poll_log = dir.join(POLL_LOG);
     let _ = fs::remove_file(&poll_log);
     let mut child = Command::new(exe);
@@ -205,6 +235,8 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
 }
 
 pub fn load(paths: &Paths, account: u32) -> Option<Record> {
+    #[cfg(target_os = "macos")]
+    check_poll_paths(paths, account).ok()?;
     let bytes = fs::read(paths.account(account).dir.join(LATEST)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -281,6 +313,8 @@ pub(crate) fn publish_poll_result(
     result: Result<Vec<Group>>,
 ) -> Result<()> {
     let now = Timestamp::now().to_string();
+    #[cfg(target_os = "macos")]
+    check_poll_paths(&d.paths, account)?;
     let (rec, covered) = match result {
         Ok(groups) => {
             let covered = ModelGroup::covered_groups(&groups);
@@ -312,6 +346,7 @@ pub(crate) fn publish_poll_result(
         }
     };
     let dir = d.paths.account(account).dir;
+    #[cfg(target_os = "linux")]
     fs::create_dir_all(&dir)?;
     let latest_bytes = serde_json::to_vec_pretty(&rec)?;
     {

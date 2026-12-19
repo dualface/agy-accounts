@@ -28,6 +28,29 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert_eq!(t1, t2);
     assert_eq!(t1, tc);
 
+    let link = || {
+        Command::new(bin)
+            .env("HOME", &home)
+            .args(["link", "--count", "2", "--dir"])
+            .arg(&link_dir)
+            .output()
+            .unwrap()
+    };
+    assert!(link().status.success());
+    fs::remove_file(link_dir.join("agy-1")).unwrap();
+    let auto = link_dir.join("agyc");
+    fs::remove_file(&auto).unwrap();
+    fs::write(&auto, "my launcher").unwrap();
+    let conflict = link();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("agyc"));
+    assert_eq!(fs::read(&auto).unwrap(), b"my launcher");
+    assert!(!link_dir.join("agy-1").is_symlink());
+    fs::remove_file(&auto).unwrap();
+    std::os::unix::fs::symlink("other-launcher", &auto).unwrap();
+    assert!(!link().status.success());
+    assert_eq!(fs::read_link(&auto).unwrap().to_str(), Some("other-launcher"));
+
     // 2) plan set / show / list / --clear / --json / unknown plan rejection.
     let out = Command::new(bin)
         .env("HOME", &home)
