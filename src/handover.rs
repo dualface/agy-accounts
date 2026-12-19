@@ -211,43 +211,47 @@ impl ExeWatch {
 /// deletes. Since the probe resolves symlinks, a daemon that starts while opt
 /// already points at another version hands over at once.
 pub fn watch_exe(d: Arc<Daemon>) {
-    let mut watch = ExeWatch::new();
     let exe = current_exe_path();
     let Some(target) = watch_target(&exe) else {
         log!("cannot watch executable {}", exe.display());
         return;
     };
-    let result = (|| -> rustix::io::Result<()> {
-        let fd = inotify::init(inotify::CreateFlags::CLOEXEC)?;
-        let flags = inotify::WatchFlags::CLOSE_WRITE
-            | inotify::WatchFlags::MOVED_TO
-            | inotify::WatchFlags::CREATE;
-        inotify::add_watch(&fd, &target.dir, flags)?;
-        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
-        let mut reader = inotify::Reader::new(&fd, &mut buf);
+    if let Err(e) = watch_loop(&target, ExeWatch::new(), |probe| perform(&d, probe)) {
+        log!("executable watch on {} stopped: {e}", target.dir.display());
+    }
+}
+
+/// Probe `target` once, then again after every matching inotify event, and
+/// call `hand_over` with the probe path for each settled replacement.
+/// `hand_over` returns only on failure; that binary is then not retried.
+fn watch_loop(
+    target: &WatchTarget,
+    mut watch: ExeWatch,
+    mut hand_over: impl FnMut(&Path) -> Result<()>,
+) -> rustix::io::Result<()> {
+    let fd = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    let flags = inotify::WatchFlags::CLOSE_WRITE
+        | inotify::WatchFlags::MOVED_TO
+        | inotify::WatchFlags::CREATE;
+    inotify::add_watch(&fd, &target.dir, flags)?;
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut reader = inotify::Reader::new(&fd, &mut buf);
+    let mut try_hand_over = |watch: &mut ExeWatch| {
         if let Some(id) = watch.settled_replacement(&target.probe)
-            && let Err(e) = perform(&d, &target.probe)
+            && let Err(e) = hand_over(&target.probe)
         {
             log!("handover failed, keeping current daemon: {e:#}");
             watch.rejected = Some(id);
         }
-        loop {
-            let event = reader.next()?;
-            if event.file_name().map(|n| n.to_bytes()) != Some(target.name.as_slice()) {
-                continue;
-            }
-            thread::sleep(SETTLE);
-            let Some(id) = watch.settled_replacement(&target.probe) else {
-                continue;
-            };
-            if let Err(e) = perform(&d, &target.probe) {
-                log!("handover failed, keeping current daemon: {e:#}");
-                watch.rejected = Some(id);
-            }
+    };
+    try_hand_over(&mut watch);
+    loop {
+        let event = reader.next()?;
+        if event.file_name().map(|n| n.to_bytes()) != Some(target.name.as_slice()) {
+            continue;
         }
-    })();
-    if let Err(e) = result {
-        log!("executable watch on {} stopped: {e}", target.dir.display());
+        thread::sleep(SETTLE);
+        try_hand_over(&mut watch);
     }
 }
 
@@ -708,6 +712,53 @@ mod tests {
                 probe: PathBuf::from("/brew/opt/agy-accounts/bin/agy-accounts"),
             }
         );
+    }
+
+    /// Repoint a Homebrew-style opt symlink inside a temporary prefix and
+    /// expect the production watch loop to probe through it, also after the
+    /// versioned directories it started from were deleted.
+    #[test]
+    fn watch_loop_hands_over_when_opt_symlink_is_repointed() {
+        let prefix =
+            std::env::temp_dir().join(format!("agy-accounts-watch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&prefix);
+        let keg = |v: &str| prefix.join("Cellar/agy-accounts").join(v);
+        for v in ["A", "B", "C"] {
+            fs::create_dir_all(keg(v).join("bin")).unwrap();
+            fs::write(keg(v).join("bin/agy-accounts"), v).unwrap();
+        }
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        let opt = prefix.join("opt/agy-accounts");
+        // Delete and recreate the symlink, as Homebrew's Keg#optlink does.
+        let repoint = |v: &str| {
+            let _ = fs::remove_file(&opt);
+            std::os::unix::fs::symlink(format!("../Cellar/agy-accounts/{v}"), &opt).unwrap();
+        };
+        repoint("A");
+        let running = keg("A").join("bin/agy-accounts");
+        let target = watch_target(&running).unwrap();
+        let watch = ExeWatch {
+            current: ident(&running),
+            rejected: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = watch_loop(&target, watch, |probe| {
+                tx.send((probe.to_path_buf(), fs::read_to_string(probe).unwrap()))
+                    .unwrap();
+                bail!("test keeps watching");
+            });
+        });
+        thread::sleep(Duration::from_millis(200));
+        let wait = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        repoint("B");
+        assert_eq!(wait(), (opt.join("bin/agy-accounts"), "B".to_string()));
+        // Only an inotify event on opt can produce this second handover.
+        fs::remove_dir_all(keg("A")).unwrap();
+        fs::remove_dir_all(keg("B")).unwrap();
+        repoint("C");
+        assert_eq!(wait(), (opt.join("bin/agy-accounts"), "C".to_string()));
+        let _ = fs::remove_dir_all(&prefix);
     }
 
     #[test]

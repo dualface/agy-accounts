@@ -37,6 +37,7 @@ const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
 const LATEST: &str = "usage.json";
 const HISTORY: &str = "usage-history.jsonl";
 const POLL_LOG: &str = "usage-poll.log";
+const SELF_EXE: &str = "/proc/self/exe";
 pub const OAUTH_TOKEN_FILES: [&str; 2] = [
     "antigravity-oauth-token",
     "antigravity-oauth-token-unified",
@@ -142,14 +143,13 @@ fn first_error_line(s: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
-    let paths = &d.paths;
-    let dir = paths.account(account).dir;
-    let poll_log = dir.join(POLL_LOG);
-    let _ = fs::remove_file(&poll_log);
-    // The daemon's own image stays executable through /proc/self/exe after an
-    // upgrade deletes its file, and the poll then speaks the daemon's protocol.
-    let mut child = Command::new("/proc/self/exe");
+/// Command that runs one usage poll for `account` through the CLI.
+///
+/// It executes /proc/self/exe: the daemon's own image stays executable there
+/// after an upgrade deletes its file, and the poll then speaks the daemon's
+/// protocol.
+fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Command {
+    let mut child = Command::new(SELF_EXE);
     child
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_CONNECTION")
@@ -158,12 +158,21 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
         .arg(account.to_string())
         .arg("--")
         .arg("--log-file")
-        .arg(&poll_log)
+        .arg(poll_log)
         .args(["usage", "--json"])
-        .current_dir(&paths.home)
+        .current_dir(home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    child
+}
+
+pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
+    let paths = &d.paths;
+    let dir = paths.account(account).dir;
+    let poll_log = dir.join(POLL_LOG);
+    let _ = fs::remove_file(&poll_log);
+    let mut child = poll_command(account, &poll_log, &paths.home);
     let mut child = {
         let _spawn = d.spawn_lock.read().unwrap();
         child.spawn().context("start usage poll")?
@@ -727,6 +736,30 @@ mod tests {
             {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8}]},
         {"name":"Claude and GPT models","buckets":[
             {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}"#;
+
+    #[test]
+    fn poll_command_runs_own_image_not_a_disk_path() {
+        let cmd = poll_command(
+            3,
+            Path::new("/h/.agy-accounts/3/usage-poll.log"),
+            Path::new("/h"),
+        );
+        assert_eq!(cmd.get_program(), SELF_EXE);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "run",
+                "3",
+                "--",
+                "--log-file",
+                "/h/.agy-accounts/3/usage-poll.log",
+                "usage",
+                "--json"
+            ]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/h")));
+    }
 
     #[test]
     fn parses_groups_and_buckets() {

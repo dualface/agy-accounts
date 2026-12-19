@@ -448,11 +448,9 @@ fn stop(paths: &Paths, force: bool, as_json: bool) -> Result<i32> {
 
 fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Result<i32> {
     let dir = dir.unwrap_or_else(|| paths.home.join(".local/bin"));
-    let exe = env::current_exe()?.canonicalize()?;
     // Link through Homebrew's opt symlink so upgrades do not leave the links
     // pointing into a deleted versioned directory.
-    let stable = handover::stable_exe_path(&exe);
-    let exe = if stable.exists() { stable } else { exe };
+    let exe = handover::stable_exe_path(&env::current_exe()?.canonicalize()?);
     std::fs::create_dir_all(&dir)?;
     let mut links = Vec::new();
     for n in 1..=count {

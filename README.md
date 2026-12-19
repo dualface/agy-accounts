@@ -73,16 +73,26 @@ Homebrew 会安装 `agy-accounts`、`libexec/agy-mount` 以及默认链接 `agy-
 
 后台服务跟随 Homebrew 的 `opt/agy-accounts` 链接。`brew upgrade` 切换版本后，后台服务自动切换到新版本，正在运行的 `agy` 不受影响；旧版本目录被清理后，额度查询照常进行。`agy-accounts link` 建立的链接也指向 `opt/agy-accounts`，升级后无需重建。
 
-> 从 0.2.0 升级时，正在运行的后台服务还不会跟随 `opt` 链接，需要手动过渡一次：
+> 从 0.2.0 升级时，正在运行的后台服务还不会跟随 `opt` 链接，需要手动过渡一次。以下三步分开执行，不要合并成一段：
 >
-> ```bash
-> HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade agy-accounts
-> old=$(readlink -f /proc/$(pgrep -f 'agy-accounts daemon' | head -1)/exe)
-> ln -s "$(brew --prefix)/opt/agy-accounts/bin/agy-accounts" "${old}.new" && mv -T "${old}.new" "$old"
-> brew cleanup agy-accounts
-> ```
+> 1. 升级，但暂时保留旧版本目录：
 >
-> `mv` 替换旧路径后，后台服务切换到新版本。确认 `agy-accounts status` 显示新版本后再清理。
+>    ```bash
+>    HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade agy-accounts
+>    ```
+>
+> 2. 把后台服务正在运行的旧路径替换为指向 `opt` 的链接，触发切换：
+>
+>    ```bash
+>    old=$(readlink -f /proc/$(pgrep -f 'agy-accounts daemon' | head -1)/exe)
+>    ln -s "$(brew --prefix)/opt/agy-accounts/bin/agy-accounts" "${old}.new" && mv -T "${old}.new" "$old"
+>    ```
+>
+> 3. 运行 `agy-accounts status`，直到括号里的版本变为新版本，再清理旧版本目录。过早清理会让后台服务找不到新版本，继续运行旧版本：
+>
+>    ```bash
+>    brew cleanup agy-accounts
+>    ```
 
 ### 从源码安装
 
