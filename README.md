@@ -14,10 +14,11 @@
 agy-1                     # 以账号 1 运行 agy
 agy-2 -c                  # 以账号 2 运行，参数原样传给 agy
 agy-3 -p "summarize"      # 以账号 3 运行一次
-agy-accounts usage        # 一次看清所有账号的剩余额度
+agyc                      # 按订阅额度和周重置时间自动选号运行 agy
+agy-accounts usage        # 一次看清所有账号的订阅和剩余额度
 ```
 
-> 💡 每个 `agy-N` 都以 `agy --dangerously-skip-permissions` 启动，并自动信任当前目录和所在 git 仓库的根目录，所以不会弹出信任确认。
+> 💡 每个 `agy-N` 和 `agyc` 都以 `agy --dangerously-skip-permissions` 启动，并自动信任当前目录和所在 git 仓库的根目录，所以不会弹出信任确认。
 
 ---
 
@@ -31,17 +32,17 @@ agy-accounts usage        # 一次看清所有账号的剩余额度
 
 ```console
 $ agy-accounts usage
-ACCOUNT       GROUP                  WINDOW  REMAINING  RESETS                   UPDATED
-work (agy-1)  Gemini Models          weekly        14%  12-17 09:18 (in 4d22h)   3m ago
-              Gemini Models          5h            73%  12-12 11:18 (in 3m)
-              Claude and GPT models  weekly       100%  12-17 09:15 (in 4d22h)
-              Claude and GPT models  5h           100%
-home (agy-2)  Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)   3m ago
-              Gemini Models          5h           100%
+ACCOUNT       PLAN  GROUP                  WINDOW  REMAINING  RESETS                   UPDATED
+work (agy-1)  20x   Gemini Models          weekly        14%  12-17 09:18 (in 4d22h)   3m ago
+                    Gemini Models          5h            73%  12-12 11:18 (in 3m)
+                    Claude and GPT models  weekly       100%  12-17 09:15 (in 4d22h)
+                    Claude and GPT models  5h           100%
+home (agy-2)  5x    Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)   3m ago
+                    Gemini Models          5h           100%
 ...
 ```
 
-先看哪个账号还有额度，再用对应的 `agy-N` 启动。账号之间随时切换，对话和设置始终是同一份。
+先看哪个账号还有额度，再用对应的 `agy-N` 手动启动，或配置订阅后直接用 `agyc` 自动选号启动。账号之间随时切换，对话和设置始终是同一份。
 
 ---
 
@@ -49,7 +50,8 @@ home (agy-2)  Gemini Models          weekly         0%  12-13 09:15 (in 22h0m)  
 
 - **多账号同时运行**：`agy-1`、`agy-2`、`agy-3` 可以同时开着，互不影响。
 - **只隔离凭据**：对话、设置、插件、历史记录全部共享，换账号不用重新配置。
-- **额度一览**：`agy-accounts usage` 列出每个账号各模型组、各时间窗口的剩余比例和重置时间。
+- **自动选号启动**：`agyc` 根据目标模型组、订阅阈值、并发预留和周重置时间自动挑选账号启动，同时保留 `agy-N` 手动选择。
+- **额度一览**：`agy-accounts usage` 列出每个账号的订阅类型及各模型组、各时间窗口的剩余比例和重置时间。
 - **账号别名**：用 `agy-accounts alias` 给账号起名，额度表里一眼认出是哪个账号。
 - **随时升级**：更新 `agy-accounts` 后，正在运行的 `agy` 不用重启。
 - **用法和 `agy` 一样**：所有参数原样传给 `agy`。
@@ -70,12 +72,12 @@ make install
 
 `HOME` 必须与系统登记的主目录一致。挂载目录必须属于当前用户，路径中不能有软链接。账号视图用于切换凭据，同一用户仍可访问其他账号的存储目录。
 
-默认安装到 `~/.local/bin`，并建立 `agy-1`、`agy-2`、`agy-3` 三个命令。请确认 `~/.local/bin` 在 `PATH` 里。
+默认安装到 `~/.local/bin`，并建立 `agy-1`、`agy-2`、`agy-3` 和 `agyc` 命令。请确认 `~/.local/bin` 在 `PATH` 里。
 
 需要更多账号时：
 
 ```bash
-agy-accounts link --count 5     # 建立 agy-1 .. agy-5
+agy-accounts link --count 5     # 建立 agy-1 .. agy-5 与 agyc
 ```
 
 安装时也可以直接指定数量：`make install ACCOUNTS=5`。
@@ -131,19 +133,72 @@ agy-accounts alias            # 列出全部别名，加 --json 输出 JSON
 - 别名最长 32 个字符，不能为空，不能含控制字符，账号之间不能重复。
 - 别名只用于显示，启动账号仍然用 `agy-N`。
 - 别名保存在 `~/.agy-accounts/<N>/alias`，设置后立即生效。
-- `usage --json` 的每个账号多一个 `alias` 字段，没设置时为 `null`。
+- `usage --json` 的每个账号包含 `alias` 和 `plan` 字段，未设置时均为 `null`。
+
+## 自动选择账号（agyc）
+
+给已登录账号配置订阅类型后，可以直接用 `agyc` 启动 `agy`，无需手动挑选 `agy-N`：
+
+```bash
+agy-accounts plan 1 20x                  # 为账号 1 设置订阅类型
+agy-accounts plan 2 5x                   # 为账号 2 设置订阅类型
+agy-accounts plan 1                      # 查看账号 1 的订阅
+agy-accounts plan 1 --clear              # 清除账号 1 的订阅
+agy-accounts plan [--json]               # 列出全部已配置订阅
+
+agy-accounts select                      # 按默认模型预览选择结果和理由（不启动、不预留）
+agy-accounts select --model claude-sonnet-5-5-high --json
+
+agyc                                     # 交互启动（stderr 显示一行所选账号与额度）
+agyc -c                                  # 原样传递参数给 agy
+agyc -p "summarize" --output-format json # 非交互成功时不向输出流附加内容
+```
+
+### 订阅与阈值配置
+
+内置订阅默认值（单位均为百分比）：
+
+| 订阅类型 | `min_weekly` | `task_5h` | 说明 |
+| -------- | ------------ | --------- | ---- |
+| `20x` | `0` | `10` | 按单任务通常不超过 5h 额度 10% 估算 |
+| `5x` | `0` | `40` | 可配置的估算默认值（未经实测，可按需调整） |
+
+可在 `~/.agy-accounts/config.json` 中覆盖内置阈值或新增订阅类型（`min_weekly` 取值 `0..=100`，`task_5h` 取值 `(0, 100]`）：
+
+```json
+{
+  "plans": {
+    "20x": { "min_weekly": 5, "task_5h": 10 },
+    "5x": { "min_weekly": 0, "task_5h": 35 },
+    "custom": { "min_weekly": 10, "task_5h": 20 }
+  }
+}
+```
+
+- 账号订阅保存在 `~/.agy-accounts/<N>/plan`，不自动推断真实套餐；未配置有效订阅的账号不会参与 `agyc` 分配。
+- `agy-N` 与 `agy-accounts run <N>` 手动入口不受订阅配置与额度阈值限制。
+
+### 选择规则与预留说明
+
+- **模型识别顺序**：依次读取 `--model`、`--settings`（内联 JSON 或文件路径）、共享 `~/.gemini/antigravity-cli/settings.json` 中的 `model`；支持模型 ID 与显示名称。Gemini（含 Orchestrator）匹配 `gemini-weekly` / `gemini-5h`，Claude 与 GPT 匹配 `3p-weekly` / `3p-5h`；无法识别时直接报错。
+- **过滤与刷新**：跳过未登录、未配置有效订阅、目标组窗口不完整或最近一次查询失败的账号。20 分钟内且未跨重置点的有效缓存直接使用；缺失、过期或已跨重置点时由后台轮询按需刷新后再判定。
+- **阈值与排序**：按原始比例判断 `weekly > 0` 且 `weekly >= min_weekly`，且 `5h` 扣除同账号同模型组预留后 `>= task_5h`。合格账号依次按 `weekly` 重置最早、`5h` 重置最早、运行实例最少、账号编号最小决胜；缺失重置时间的窗口在对应比较项排在有时间之后。
+- **并发预留与限制**：预留是两轮额度查询之间的并发防撞估算，由后台服务按账号和模型组原子登记，并在热交接时保留。启动前失败会释放对应预留；正常退出后保留至下一次成功刷新（且仅清除查询开始前已登记、并被本次查询覆盖的模型组预留）；刷新失败保留预留。无可用账号时非零退出并说明原因与预计恢复时间（可推算时），不会等待额度恢复、降低阈值或在会话中途切换账号。
 
 ## 常用命令
 
 | 命令                                                 | 说明                                                         |
 | ---------------------------------------------------- | ------------------------------------------------------------ |
-| `agy-N [agy 参数]`                                   | 以账号 N 运行 agy                                            |
-| `agy-accounts run <N> [-- agy 参数]`                 | 同上，不用软链接时使用                                       |
-| `agy-accounts usage [--json]`                        | 查看所有账号的剩余额度                                       |
-| `agy-accounts alias [N] [名称] [--clear] [--json]`   | 设置、查看或清除账号别名；不带参数时列出全部别名            |
+| `agy-N [agy 参数]`                                   | 以账号 N 手动运行 agy                                        |
+| `agyc [agy 参数]`                                    | 按订阅额度和重置时间自动选择账号运行 agy                     |
+| `agy-accounts run <N> [-- agy 参数]`                 | 手动以账号 N 运行 agy，不用软链接时使用                      |
+| `agy-accounts plan [N] [套餐] [--clear] [--json]`    | 设置、查看、清除或列出账号订阅类型                           |
+| `agy-accounts select [--model 模型] [--json]`        | 预览 `agyc` 的选号结果与排除依据（不启动、不占预留）         |
+| `agy-accounts usage [--json]`                        | 查看所有账号的订阅类型与剩余额度                             |
+| `agy-accounts alias [N] [名称] [--clear] [--json]`   | 设置、查看或清除账号别名；不带参数时列出全部别名             |
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |
 | `agy-accounts stop [--force] [--json]`               | 停止后台服务；有 agy 在运行时需要加 `--force`                |
-| `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 命令，默认 3 个，默认放在 `~/.local/bin` |
+| `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令，默认 3 个，默认 `~/.local/bin` |
 
 后台服务会在运行 `agy-N` 或 `agy-accounts usage` 时自动启动，通常不需要手动管理。`agy` 不在 `PATH` 里时，用环境变量 `AGY_BIN` 指定它的路径。
 
