@@ -248,7 +248,7 @@ impl Daemon {
                 self.refresh_wait_timeout,
                 |event| {
                     let reply = match event {
-                        usage::RefreshProgress::Waiting {
+                        usage::RefreshProgress::Started {
                             account,
                             index,
                             total,

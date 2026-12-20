@@ -201,6 +201,48 @@ fn refresh_does_not_report_cached_success_when_publication_fails() {
 }
 
 #[test]
+fn refresh_progress_reports_the_poll_already_in_flight_first() {
+    let refresh = usage::RefreshCoordinator::new();
+    refresh.begin_background(2);
+    let (send, receive) = std::sync::mpsc::channel();
+
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            refresh.request_with_progress(
+                || {},
+                &[1, 2],
+                Duration::from_secs(3),
+                |event| {
+                    send.send(event)?;
+                    Ok(())
+                },
+            )
+        });
+        let next_event = || receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        for (index, account) in [(1, 2), (2, 1)] {
+            assert!(matches!(
+                next_event(),
+                usage::RefreshProgress::Started { account: n, index: i, total: 2 }
+                    if n == account && i == index
+            ));
+            refresh.finish(account, Err(anyhow::anyhow!("test write failed")));
+            let usage::RefreshProgress::Finished(Err(error)) = next_event() else {
+                panic!("expected the current poll's result before the next progress event");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("cannot record refreshed usage for agy-{account}"))
+            );
+            if account == 2 {
+                assert_eq!(refresh.pop_pending(), Some(1));
+            }
+        }
+        waiter.join().unwrap().unwrap();
+    });
+}
+
+#[test]
 fn in_flight_login_change_discards_quota_and_keeps_reservations() {
     let paths = temp_paths("switch");
     mark_logged_in(&paths, 1);

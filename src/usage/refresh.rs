@@ -6,10 +6,14 @@ use anyhow::{Result, bail};
 
 use super::CachedRecord;
 
-type PollResult = Arc<OnceLock<Result<CachedRecord, String>>>;
+#[derive(Default)]
+struct Poll {
+    start_order: OnceLock<u64>,
+    result: OnceLock<Result<CachedRecord, String>>,
+}
 
 pub(crate) enum RefreshProgress {
-    Waiting {
+    Started {
         account: u32,
         index: usize,
         total: usize,
@@ -21,9 +25,23 @@ pub(crate) enum RefreshProgress {
 struct RefreshState {
     // Each waiter holds the result of the exact poll it joined, even if
     // another round finishes before the waiter wakes up.
-    outstanding: HashMap<u32, PollResult>,
+    outstanding: HashMap<u32, Arc<Poll>>,
     pending: Vec<u32>,
     in_flight: Option<u32>,
+    next_start_order: u64,
+}
+
+impl RefreshState {
+    fn start(&mut self, account: u32) {
+        self.outstanding
+            .entry(account)
+            .or_default()
+            .start_order
+            .set(self.next_start_order)
+            .expect("poll started twice");
+        self.next_start_order += 1;
+        self.in_flight = Some(account);
+    }
 }
 
 /// Single-flight coordinator between `poll_loop` and on-demand refresh callers.
@@ -53,8 +71,11 @@ impl RefreshCoordinator {
             return Ok(Vec::new());
         }
         let (targets, deadline) = self.enqueue(wake, accounts, per_account_timeout);
-        self.wait_until(deadline, || {
-            targets.iter().all(|(_, target)| target.get().is_some())
+        self.wait_for(deadline, || {
+            targets
+                .iter()
+                .all(|(_, target)| target.result.get().is_some())
+                .then_some(())
         })?;
         targets
             .into_iter()
@@ -72,15 +93,26 @@ impl RefreshCoordinator {
         if accounts.is_empty() {
             return Ok(());
         }
-        let (targets, deadline) = self.enqueue(wake, accounts, per_account_timeout);
+        let (mut targets, deadline) = self.enqueue(wake, accounts, per_account_timeout);
         let total = targets.len();
-        for (index, (account, target)) in targets.into_iter().enumerate() {
-            progress(RefreshProgress::Waiting {
+        for index in 1..=total {
+            // A poll joined by this request may already be running or queued
+            // ahead of an account with a lower number.
+            let next = self.wait_for(deadline, || {
+                targets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (_, target))| target.start_order.get().map(|order| (order, i)))
+                    .min()
+                    .map(|(_, i)| i)
+            })?;
+            let (account, target) = targets.swap_remove(next);
+            progress(RefreshProgress::Started {
                 account,
-                index: index + 1,
+                index,
                 total,
             })?;
-            self.wait_until(deadline, || target.get().is_some())?;
+            self.wait_for(deadline, || target.result.get())?;
             // Progress writes to the client socket outside the coordinator lock.
             progress(RefreshProgress::Finished(Self::completed_record(
                 account, &target,
@@ -94,7 +126,7 @@ impl RefreshCoordinator {
         wake: impl Fn(),
         accounts: &[u32],
         per_account_timeout: Duration,
-    ) -> (Vec<(u32, PollResult)>, Instant) {
+    ) -> (Vec<(u32, Arc<Poll>)>, Instant) {
         let (targets, slots) = {
             let mut st = self.state.lock().unwrap();
             let mut seen = HashSet::new();
@@ -123,9 +155,12 @@ impl RefreshCoordinator {
         (targets, deadline)
     }
 
-    fn wait_until(&self, deadline: Instant, ready: impl Fn() -> bool) -> Result<()> {
+    fn wait_for<T>(&self, deadline: Instant, ready: impl Fn() -> Option<T>) -> Result<T> {
         let mut guard = self.state.lock().unwrap();
-        while !ready() {
+        loop {
+            if let Some(value) = ready() {
+                return Ok(value);
+            }
             let now = Instant::now();
             if now >= deadline {
                 bail!("usage refresh timed out before all requested accounts finished refreshing");
@@ -133,11 +168,11 @@ impl RefreshCoordinator {
             let (g, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
             guard = g;
         }
-        Ok(())
     }
 
-    fn completed_record(account: u32, target: &PollResult) -> Result<CachedRecord> {
+    fn completed_record(account: u32, target: &Poll) -> Result<CachedRecord> {
         target
+            .result
             .get()
             .expect("completed poll")
             .clone()
@@ -150,14 +185,16 @@ impl RefreshCoordinator {
             return None;
         }
         let acc = st.pending.remove(0);
-        st.in_flight = Some(acc);
+        st.start(acc);
+        self.cv.notify_all();
         Some(acc)
     }
 
     pub fn begin_background(&self, account: u32) {
         let mut st = self.state.lock().unwrap();
         st.pending.retain(|&a| a != account);
-        st.in_flight = Some(account);
+        st.start(account);
+        self.cv.notify_all();
     }
 
     pub fn finish(&self, account: u32, recorded: Result<CachedRecord>) {
@@ -165,8 +202,8 @@ impl RefreshCoordinator {
         if st.in_flight == Some(account) {
             st.in_flight = None;
         }
-        if let Some(result) = st.outstanding.remove(&account) {
-            result
+        if let Some(poll) = st.outstanding.remove(&account) {
+            poll.result
                 .set(recorded.map_err(|e| format!("{e:#}")))
                 .expect("poll completed twice");
         }
