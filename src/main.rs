@@ -32,7 +32,8 @@ mod usage;
 
 use std::env;
 use std::ffi::OsString;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -208,7 +209,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Refresh quota usage now and wait for the results.
+    /// Refresh quota usage now and show each account's result as it becomes available.
     #[command(after_help = "Examples:\n  agy-accounts refresh\n  agy-accounts refresh 3 --json")]
     Refresh {
         /// Account number (defaults to all logged-in accounts).
@@ -407,16 +408,22 @@ fn real_main() -> Result<i32> {
         } => plan_cmd(&paths, account, plan, clear, json),
         Cmd::Select { model, json } => select_cmd(&paths, model, json),
         Cmd::Usage { json } => show_usage(&paths, json),
-        Cmd::Refresh { account, json } => match refresh_usage(&paths, account) {
-            Ok(records) => print_usage(&paths, &records, true, true, json),
-            Err(e) if json => {
+        Cmd::Refresh {
+            account,
+            json: false,
+        } => refresh_text(&paths, account, std::io::stdout().lock()),
+        Cmd::Refresh {
+            account,
+            json: true,
+        } => match refresh_usage(&paths, account) {
+            Ok(records) => print_usage(&paths, &records, true, true, true),
+            Err(e) => {
                 println!(
                     "{}",
                     json!({"ok":false, "message":format!("{e:#}"), "accounts":[]})
                 );
                 Ok(1)
             }
-            Err(e) => Err(e),
         },
         Cmd::Daemon {
             handover_version: true,
@@ -582,21 +589,91 @@ fn show_usage(paths: &Paths, as_json: bool) -> Result<i32> {
 
 type UsageRow = (u32, Option<usage::Record>);
 
-fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<UsageRow>> {
+fn open_refresh(
+    paths: &Paths,
+    account: Option<u32>,
+    progress: bool,
+) -> Result<BufReader<UnixStream>> {
     let mut stream = launcher::connect_or_spawn(paths)?;
-    proto::send(&mut stream, &Request::Refresh { account })?;
-    match proto::recv(&mut BufReader::new(stream))? {
-        Some(Response::Refreshed { records }) => Ok(records
-            .into_iter()
-            .map(|snapshot| {
-                let r = snapshot.into_refresh_result(paths);
-                (r.account, Some(r))
-            })
-            .collect()),
+    proto::send(&mut stream, &Request::Refresh { account, progress })?;
+    Ok(BufReader::new(stream))
+}
+
+fn read_refresh_reply(reader: &mut impl BufRead) -> Result<Response> {
+    match proto::recv(reader)? {
         Some(Response::Error { message }) => bail!("{message}"),
-        Some(other) => bail!("unexpected daemon reply: {other:?}"),
+        Some(reply) => Ok(reply),
         None => bail!("daemon closed the connection; if outdated, run agy-accounts restart"),
     }
+}
+
+fn refresh_rows(paths: &Paths, records: Vec<usage::CachedRecord>) -> Vec<UsageRow> {
+    records
+        .into_iter()
+        .map(|snapshot| {
+            let record = snapshot.into_refresh_result(paths);
+            (record.account, Some(record))
+        })
+        .collect()
+}
+
+fn refresh_usage(paths: &Paths, account: Option<u32>) -> Result<Vec<UsageRow>> {
+    match read_refresh_reply(&mut open_refresh(paths, account, false)?)? {
+        Response::Refreshed { records } => Ok(refresh_rows(paths, records)),
+        other => bail!("unexpected daemon reply: {other:?}"),
+    }
+}
+
+fn refresh_text(paths: &Paths, account: Option<u32>, mut out: impl Write) -> Result<i32> {
+    let mut reader = open_refresh(paths, account, true)?;
+    let aliases = alias::load_all(paths);
+    let plans = plan::load_all(paths);
+    let mut failed = false;
+    loop {
+        match read_refresh_reply(&mut reader)? {
+            Response::Refreshing {
+                account,
+                index,
+                total,
+            } => {
+                if index > 1 {
+                    writeln!(out)?;
+                }
+                let name = alias::display(account, aliases.get(&account).map(String::as_str));
+                writeln!(out, "[{index}/{total}] Refreshing {name}...")?;
+            }
+            Response::RefreshResult {
+                result: Ok(snapshot),
+            } => {
+                let record = snapshot.into_refresh_result(paths);
+                failed |= !record.ok;
+                let rows = [(record.account, Some(record))];
+                write!(out, "{}", usage::render(&rows, &aliases, &plans))?;
+            }
+            Response::RefreshResult {
+                result: Err(message),
+            } => {
+                failed = true;
+                writeln!(out, "{message}")?;
+            }
+            Response::RefreshFinished => return Ok(i32::from(failed)),
+            // Older daemons ignore the progress option and return one batch.
+            Response::Refreshed { records } => {
+                let rows = refresh_rows(paths, records);
+                write!(out, "{}", usage::render(&rows, &aliases, &plans))?;
+                out.flush()?;
+                return Ok(i32::from(any_usage_failed(&rows)));
+            }
+            other => bail!("unexpected daemon reply: {other:?}"),
+        }
+        out.flush()?;
+    }
+}
+
+fn any_usage_failed(records: &[UsageRow]) -> bool {
+    records
+        .iter()
+        .any(|(_, record)| !record.as_ref().is_some_and(|record| record.ok))
 }
 
 fn print_usage(
@@ -606,10 +683,7 @@ fn print_usage(
     refreshed: bool,
     as_json: bool,
 ) -> Result<i32> {
-    let failed = refreshed
-        && records
-            .iter()
-            .any(|(_, r)| !r.as_ref().is_some_and(|r| r.ok));
+    let failed = refreshed && any_usage_failed(records);
     let aliases = alias::load_all(paths);
     let plans = plan::load_all(paths);
     if as_json {

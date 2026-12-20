@@ -35,6 +35,8 @@ pub enum Request {
     },
     Refresh {
         account: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress: bool,
     },
     Status,
     Stop {
@@ -59,6 +61,15 @@ pub enum Response {
     Refreshed {
         records: Vec<crate::usage::CachedRecord>,
     },
+    Refreshing {
+        account: u32,
+        index: usize,
+        total: usize,
+    },
+    RefreshResult {
+        result: Result<Box<crate::usage::CachedRecord>, String>,
+    },
+    RefreshFinished,
     Status(StatusReport),
     Stopping,
     Error {

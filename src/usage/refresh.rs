@@ -8,6 +8,15 @@ use super::CachedRecord;
 
 type PollResult = Arc<OnceLock<Result<CachedRecord, String>>>;
 
+pub(crate) enum RefreshProgress {
+    Waiting {
+        account: u32,
+        index: usize,
+        total: usize,
+    },
+    Finished(Result<CachedRecord>),
+}
+
 #[derive(Default)]
 struct RefreshState {
     // Each waiter holds the result of the exact poll it joined, even if
@@ -43,6 +52,49 @@ impl RefreshCoordinator {
         if accounts.is_empty() {
             return Ok(Vec::new());
         }
+        let (targets, deadline) = self.enqueue(wake, accounts, per_account_timeout);
+        self.wait_until(deadline, || {
+            targets.iter().all(|(_, target)| target.get().is_some())
+        })?;
+        targets
+            .into_iter()
+            .map(|(account, target)| Self::completed_record(account, &target))
+            .collect()
+    }
+
+    pub(crate) fn request_with_progress(
+        &self,
+        wake: impl Fn(),
+        accounts: &[u32],
+        per_account_timeout: Duration,
+        mut progress: impl FnMut(RefreshProgress) -> Result<()>,
+    ) -> Result<()> {
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        let (targets, deadline) = self.enqueue(wake, accounts, per_account_timeout);
+        let total = targets.len();
+        for (index, (account, target)) in targets.into_iter().enumerate() {
+            progress(RefreshProgress::Waiting {
+                account,
+                index: index + 1,
+                total,
+            })?;
+            self.wait_until(deadline, || target.get().is_some())?;
+            // Progress writes to the client socket outside the coordinator lock.
+            progress(RefreshProgress::Finished(Self::completed_record(
+                account, &target,
+            )))?;
+        }
+        Ok(())
+    }
+
+    fn enqueue(
+        &self,
+        wake: impl Fn(),
+        accounts: &[u32],
+        per_account_timeout: Duration,
+    ) -> (Vec<(u32, PollResult)>, Instant) {
         let (targets, slots) = {
             let mut st = self.state.lock().unwrap();
             let mut seen = HashSet::new();
@@ -68,19 +120,12 @@ impl RefreshCoordinator {
         };
         wake();
         let deadline = Instant::now() + per_account_timeout.saturating_mul(slots);
+        (targets, deadline)
+    }
+
+    fn wait_until(&self, deadline: Instant, ready: impl Fn() -> bool) -> Result<()> {
         let mut guard = self.state.lock().unwrap();
-        loop {
-            let done = targets.iter().all(|(_, target)| target.get().is_some());
-            if done {
-                return targets
-                    .iter()
-                    .map(|(account, target)| {
-                        target.get().expect("completed poll").clone().map_err(|e| {
-                            anyhow::anyhow!("cannot record refreshed usage for agy-{account}: {e}")
-                        })
-                    })
-                    .collect();
-            }
+        while !ready() {
             let now = Instant::now();
             if now >= deadline {
                 bail!("usage refresh timed out before all requested accounts finished refreshing");
@@ -88,6 +133,15 @@ impl RefreshCoordinator {
             let (g, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
             guard = g;
         }
+        Ok(())
+    }
+
+    fn completed_record(account: u32, target: &PollResult) -> Result<CachedRecord> {
+        target
+            .get()
+            .expect("completed poll")
+            .clone()
+            .map_err(|e| anyhow::anyhow!("cannot record refreshed usage for agy-{account}: {e}"))
     }
 
     pub fn pop_pending(&self) -> Option<u32> {

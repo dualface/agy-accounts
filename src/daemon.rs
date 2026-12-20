@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -229,13 +229,43 @@ impl Daemon {
         )
     }
 
-    fn refresh_usage(&self, account: Option<u32>) -> Result<Response> {
+    fn refresh_usage(
+        &self,
+        account: Option<u32>,
+        progress: bool,
+        writer: &mut impl Write,
+    ) -> Result<Response> {
         let mut accounts = usage::accounts(&self.paths);
         if let Some(n) = account {
             anyhow::ensure!(accounts.contains(&n), "agy-{n} is not logged in");
             accounts.retain(|a| *a == n);
         }
         anyhow::ensure!(!accounts.is_empty(), "no logged-in accounts");
+        if progress {
+            self.refresh.request_with_progress(
+                || self.wake_poller(),
+                &accounts,
+                self.refresh_wait_timeout,
+                |event| {
+                    let reply = match event {
+                        usage::RefreshProgress::Waiting {
+                            account,
+                            index,
+                            total,
+                        } => Response::Refreshing {
+                            account,
+                            index,
+                            total,
+                        },
+                        usage::RefreshProgress::Finished(result) => Response::RefreshResult {
+                            result: result.map(Box::new).map_err(|e| format!("{e:#}")),
+                        },
+                    };
+                    proto::send(writer, &reply)
+                },
+            )?;
+            return Ok(Response::RefreshFinished);
+        }
         let records = self.wait_for_usage(&accounts)?;
         Ok(Response::Refreshed { records })
     }
@@ -580,10 +610,12 @@ impl Daemon {
                         .to_string(),
                 },
             ),
-            Request::Refresh { account } => {
-                let reply = self.refresh_usage(account).unwrap_or_else(|e| Response::Error {
-                    message: format!("{e:#}"),
-                });
+            Request::Refresh { account, progress } => {
+                let reply = self
+                    .refresh_usage(account, progress, &mut writer)
+                    .unwrap_or_else(|e| Response::Error {
+                        message: format!("{e:#}"),
+                    });
                 proto::send(&mut writer, &reply)
             }
             Request::Status => proto::send(&mut writer, &Response::Status(self.status())),

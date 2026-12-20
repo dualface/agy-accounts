@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod refresh;
 pub use refresh::RefreshCoordinator;
+pub(crate) use refresh::RefreshProgress;
 use std::thread;
 use std::time::{Duration, Instant};
 

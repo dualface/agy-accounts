@@ -1,5 +1,7 @@
+use std::io::{BufRead, BufWriter, Read};
+
 use super::*;
-use crate::{print_usage, refresh_usage};
+use crate::{print_usage, refresh_text, refresh_usage};
 
 #[test]
 fn explicit_refresh_ignores_fresh_cache_and_reports_each_account() {
@@ -45,6 +47,113 @@ fn explicit_refresh_ignores_fresh_cache_and_reports_each_account() {
     assert!(!failed.ok);
     assert_eq!(failed.error.as_deref(), Some("test poll failed"));
     assert_eq!(*polls.lock().unwrap(), [2, 1, 2]);
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn text_refresh_flushes_progress_and_each_account_before_the_next_finishes() {
+    let paths = temp_paths("progress");
+    for n in 1..=2 {
+        mark_logged_in(&paths, n);
+    }
+    alias::set(&paths, 1, "work").unwrap();
+    let (release_poll, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |n| {
+            gate.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+            if n == 2 {
+                anyhow::bail!("test poll failed");
+            }
+            Ok(full_groups(0.1, 0.2, 0.3, 0.4))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(5),
+    );
+    let server = Arc::clone(&td.daemon);
+    let handler = thread::spawn(move || server.serve_conn(listener.accept().unwrap().0));
+    let poller = thread::spawn(move || usage::poll_pending_batch(&td.daemon));
+    let (writer, reader) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let cli_paths = paths.clone();
+    let cli = thread::spawn(move || refresh_text(&cli_paths, None, BufWriter::new(writer)));
+
+    let mut output = BufReader::new(reader);
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "[1/2] Refreshing work (agy-1)...\n");
+    release_poll.send(()).unwrap();
+
+    let mut first_table = String::new();
+    loop {
+        line.clear();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+        if line == "[2/2] Refreshing agy-2...\n" {
+            break;
+        }
+        first_table.push_str(&line);
+    }
+    assert!(first_table.starts_with("ACCOUNT"));
+    assert!(first_table.contains("10%"));
+    assert!(first_table.ends_with("\n\n"));
+    assert_eq!(first_table.matches("\n\n").count(), 1);
+    release_poll.send(()).unwrap();
+
+    let mut second_table = String::new();
+    output.read_to_string(&mut second_table).unwrap();
+    assert!(second_table.contains("test poll failed"));
+    assert!(!second_table.ends_with("\n\n"));
+    assert_eq!(cli.join().unwrap().unwrap(), 1);
+    handler.join().unwrap().unwrap();
+    poller.join().unwrap();
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn text_refresh_accepts_a_batch_from_an_older_daemon() {
+    let paths = temp_paths("legacy");
+    mark_logged_in(&paths, 1);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(|_| Ok(full_groups(0.1, 0.2, 0.3, 0.4)))),
+        ReservationBookSnap::default(),
+        Duration::from_secs(2),
+    );
+    let server = Arc::clone(&td.daemon);
+    let poller = thread::spawn(move || usage::poll_pending_batch(&td.daemon));
+    let handler = thread::spawn(move || {
+        server.serve_conn(listener.accept().unwrap().0).unwrap();
+        let record: usage::CachedRecord = serde_json::from_reader(
+            File::open(server.paths.account(1).dir.join("usage.json")).unwrap(),
+        )
+        .unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let request: serde_json::Value = proto::recv(&mut reader).unwrap().unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"op": "refresh", "account": 1, "progress": true})
+        );
+        proto::send(
+            &mut stream,
+            &Response::Refreshed {
+                records: vec![record],
+            },
+        )
+        .unwrap();
+    });
+    refresh_usage(&paths, Some(1)).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(refresh_text(&paths, Some(1), &mut out).unwrap(), 0);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with("ACCOUNT"));
+    assert!(text.contains("agy-1"));
+    assert!(text.contains("10%"));
+    handler.join().unwrap();
+    poller.join().unwrap();
     fs::remove_dir_all(paths.home).unwrap();
 }
 
