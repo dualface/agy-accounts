@@ -832,7 +832,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let image = dir.join("image");
-        fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+        // Copy in another process: a child forked by a concurrent test would
+        // inherit our write descriptor and make the image "busy" for exec.
+        let copied = Command::new("cp").arg(std::env::current_exe().unwrap()).arg(&image).status();
+        assert!(copied.unwrap().success());
         let out = Command::new(&image)
             .args(["--exact", "usage::tests::deleted_image_child", "--ignored"])
             .env(DELETED_IMAGE_ENV, &image)
