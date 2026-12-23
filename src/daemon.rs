@@ -630,7 +630,8 @@ impl Daemon {
                         &mut writer,
                         &Response::Error {
                             message: format!(
-                                "{running} agy instance(s) still running; use --force"
+                                "{running} agy instance(s) still running ({}); use --force",
+                                self.status().sessions().join("; ")
                             ),
                         },
                     );

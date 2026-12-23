@@ -68,12 +68,12 @@ struct FakeDaemon {
 
 impl FakeDaemon {
     fn start(mode: &str) -> Self {
-        Self::start_logging_to(mode, Stdio::null())
+        let exe = std::env::current_exe().unwrap();
+        Self::spawn(temp_paths("svc"), &exe, mode, Stdio::null())
     }
 
-    fn start_logging_to(mode: &str, log: Stdio) -> Self {
-        let paths = temp_paths("svc");
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
+    fn spawn(paths: Paths, exe: &std::path::Path, mode: &str, log: Stdio) -> Self {
+        let mut cmd = Command::new(exe);
         #[cfg(target_os = "macos")]
         std::os::unix::process::CommandExt::arg0(&mut cmd, "agy-accounts");
         let child = cmd
@@ -126,7 +126,7 @@ fn responsive_process_stops_by_itself_and_only_refuses_for_sessions() {
     let mut busy = FakeDaemon::start("busy");
     assert_eq!(
         busy.refusal(),
-        "1 agy instance(s) still running; use --force"
+        "1 agy instance(s) still running (agy-2 pid 4242 cwd /work); use --force"
     );
     assert_eq!(stop(&busy.paths, true).unwrap(), Stopped::Gracefully);
 }
@@ -177,6 +177,22 @@ fn other_programs_holding_the_lock_are_not_signalled() {
 }
 
 #[test]
+fn another_program_with_the_same_arguments_is_not_signalled() {
+    let paths = temp_paths("svc");
+    let exe = paths.home.join("other-program");
+    // Copied by another process, see `poll_command_spawns_after_own_image_is_deleted`.
+    let copied = Command::new("cp")
+        .arg(std::env::current_exe().unwrap())
+        .arg(&exe)
+        .status();
+    assert!(copied.unwrap().success());
+    let mut other = FakeDaemon::spawn(paths, &exe, "socketless", Stdio::null());
+    let e = stop(&other.paths, true).unwrap_err().to_string();
+    assert!(e.contains("cannot be identified"), "{e}");
+    assert!(other.running());
+}
+
+#[test]
 fn live_process_is_never_taken_for_gone_while_other_locks_change() {
     let mut d = FakeDaemon::start("silent");
     let stop_churn = std::sync::atomic::AtomicBool::new(false);
@@ -205,6 +221,7 @@ fn live_process_is_never_taken_for_gone_while_other_locks_change() {
 #[test]
 fn full_disk_does_not_break_a_thread_that_logs_under_a_lock() {
     let full = fs::File::options().write(true).open("/dev/full").unwrap();
-    let d = FakeDaemon::start_logging_to("log", full.into());
+    let exe = std::env::current_exe().unwrap();
+    let d = FakeDaemon::spawn(temp_paths("svc"), &exe, "log", full.into());
     assert_eq!(stop(&d.paths, false).unwrap(), Stopped::Gracefully);
 }

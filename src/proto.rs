@@ -90,6 +90,17 @@ pub struct StatusReport {
     pub accounts: Vec<AccountStatus>,
 }
 
+impl StatusReport {
+    /// Every running instance, described for a refusal to stop.
+    pub fn sessions(&self) -> Vec<String> {
+        self.accounts
+            .iter()
+            .flat_map(|a| a.instances.iter().map(move |i| (a.account, i)))
+            .map(|(n, i)| format!("agy-{n} pid {} cwd {}", i.pid, i.cwd))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountStatus {
     pub account: u32,

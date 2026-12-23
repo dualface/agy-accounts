@@ -155,6 +155,12 @@ pub(crate) fn record_pid(lock: impl std::os::fd::AsFd) -> Result<()> {
     Ok(())
 }
 
+/// File name of this program, which the daemon runs as well.
+fn own_name() -> Option<String> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    Some(exe.file_name()?.to_str()?.to_owned())
+}
+
 /// Never signal another program that happens to hold the lock.
 #[cfg(target_os = "linux")]
 fn is_daemon(pid: Pid) -> bool {
@@ -162,13 +168,18 @@ fn is_daemon(pid: Pid) -> bool {
     let dir = format!("/proc/{}", pid.as_raw_nonzero());
     let own = fs::metadata(&dir).is_ok_and(|m| m.uid() == rustix::process::getuid().as_raw());
     let args = fs::read(format!("{dir}/cmdline")).unwrap_or_default();
-    own && args.split(|b| *b == 0).nth(1) == Some(b"daemon")
+    // An upgrade may have deleted the file that the daemon runs from.
+    let program = fs::read_link(format!("{dir}/exe")).is_ok_and(|exe| {
+        let name = exe.file_name().and_then(|n| n.to_str());
+        name.map(|n| n.trim_end_matches(" (deleted)")) == own_name().as_deref()
+    });
+    own && program && args.split(|b| *b == 0).nth(1) == Some(b"daemon")
 }
 
 #[cfg(target_os = "macos")]
 fn is_daemon(pid: Pid) -> bool {
     let Ok(out) = std::process::Command::new("/bin/ps")
-        .args(["-ww", "-o", "uid=,args=", "-p"])
+        .args(["-ww", "-o", "uid=,ucomm=,args=", "-p"])
         .arg(pid.as_raw_nonzero().to_string())
         .output()
     else {
@@ -178,7 +189,9 @@ fn is_daemon(pid: Pid) -> bool {
     // The launcher and handover both start it as `agy-accounts daemon`.
     let mut fields = line.split_whitespace();
     let own = fields.next() == Some(&rustix::process::getuid().as_raw().to_string());
-    own && fields.nth(1) == Some("daemon")
+    // The kernel keeps at most 16 bytes of the program name.
+    let program = own_name().is_some_and(|n| fields.next() == Some(n.get(..16).unwrap_or(&n)));
+    own && program && fields.nth(1) == Some("daemon")
 }
 
 /// Wait until `daemon` is gone. A successor that another command starts
@@ -215,12 +228,7 @@ fn ensure_no_sessions(paths: &Paths) -> Result<()> {
              use --force to end it and interrupt any sessions"
         );
     };
-    let sessions: Vec<String> = report
-        .accounts
-        .iter()
-        .flat_map(|a| a.instances.iter().map(move |i| (a.account, i)))
-        .map(|(n, i)| format!("agy-{n} pid {} cwd {}", i.pid, i.cwd))
-        .collect();
+    let sessions = report.sessions();
     ensure!(
         sessions.is_empty(),
         "daemon is not responding to stop and {} agy instance(s) still running ({}); \
