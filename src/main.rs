@@ -46,13 +46,17 @@ use crate::proto::{Request, Response};
 
 #[macro_export]
 macro_rules! log {
-    ($($arg:tt)*) => {{
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        eprintln!("[{now}] {}", format!($($arg)*));
-    }};
+    ($($arg:tt)*) => { $crate::write_log(format_args!($($arg)*)) };
+}
+
+/// Append one line to the daemon log. `eprintln!` would panic when the disk
+/// is full, killing the calling thread and poisoning the locks it holds.
+pub(crate) fn write_log(message: std::fmt::Arguments<'_>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::io::stderr().write_all(format!("[{now}] {message}\n").as_bytes());
 }
 
 const ABOUT: &str = "Run agy under several accounts at once with shared conversations.";

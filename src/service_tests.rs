@@ -200,3 +200,11 @@ fn live_process_is_never_taken_for_gone_while_other_locks_change() {
     });
     assert!(d.running());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_disk_does_not_break_a_thread_that_logs_under_a_lock() {
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let d = FakeDaemon::start_logging_to("log", full.into());
+    assert_eq!(stop(&d.paths, false).unwrap(), Stopped::Gracefully);
+}
