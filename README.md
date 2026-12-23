@@ -288,8 +288,8 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 | `agy-accounts alias [N] [名称] [--clear] [--json]`   | 设置、查看或清除账号别名；不带参数时列出全部别名             |
 | `agy-accounts status [--json]`                       | 查看后台服务、已启用的账号和正在运行的实例                   |
 | `agy-accounts start [--json]` | 启动后台服务，已运行时复用现有进程 |
-| `agy-accounts restart [--force] [--json]` | 重启后台服务，未运行时直接启动。有运行中的实例时默认拒绝，强制重启会中断这些实例的共享状态处理 |
-| `agy-accounts stop [--force] [--json]`               | 停止后台服务；有 agy 在运行时需要加 `--force`                |
+| `agy-accounts restart [--force] [--json]` | 重启后台服务，未运行时直接启动。后台服务无响应时结束旧进程再启动新进程。有运行中的实例时默认拒绝，强制重启会中断这些实例的共享状态处理 |
+| `agy-accounts stop [--force] [--json]`               | 停止后台服务，无响应时结束其进程；有 agy 在运行时需要加 `--force`                |
 | `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令，默认 3 个，默认 `~/.local/bin` |
 | `agy-accounts install-helper [--helper PATH] [--json]` | 仅 Linux，安装或更新本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
 | `agy-accounts uninstall-helper [--json]`             | 仅 Linux，移除本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
@@ -305,6 +305,7 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 - 别的账号刚创建的对话，可能过一会儿才出现在对话列表或搜索里。
 - 两个账号同时修改同一项设置时，后保存的生效。
 - 后台服务的日志在 `~/.agy-accounts/daemon.log`。
+- 后台服务异常时（例如 `agy-N` 启动即断开、`agyc` 或 `refresh` 一直没有结果），运行 `agy-accounts restart`。仍有 agy 在运行，或后台服务已无法回答是否有 agy 在运行时，该命令会拒绝并说明原因；确认可以中断后加 `--force`。被中断的 agy 需要退出后重新启动。macOS 上，如果无响应的后台服务来自 0.3.1 或更早版本，需要先手动结束其进程。
 
 ## 开发
 

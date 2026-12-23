@@ -11,7 +11,7 @@ use std::os::fd::IntoRawFd;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
 use std::thread;
@@ -34,10 +34,14 @@ use crate::usage::{self, Bucket, Group, Record};
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-fn temp_paths(tag: &str) -> Paths {
+pub(crate) fn temp_paths(tag: &str) -> Paths {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let home = std::env::temp_dir().join(format!("agyc-{:.3}-{}-{seq}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&home);
+    paths_at(home)
+}
+
+pub(crate) fn paths_at(home: PathBuf) -> Paths {
     let root = home.join(".agy-accounts");
     // Darwin's long temporary directory leaves little room in sockaddr_un.
     let runtime = home.join("r");
@@ -141,8 +145,8 @@ fn fresh_record(account: u32, groups: Vec<Group>) -> Record {
     }
 }
 
-struct TestDaemon {
-    daemon: Arc<Daemon>,
+pub(crate) struct TestDaemon {
+    pub(crate) daemon: Arc<Daemon>,
     paths: Paths,
 }
 
@@ -158,7 +162,7 @@ impl TestDaemon {
         td
     }
 
-    fn prepare(
+    pub(crate) fn prepare(
         paths: Paths,
         poller: Option<TestPoller>,
         res_snap: ReservationBookSnap,
@@ -193,7 +197,7 @@ impl TestDaemon {
         (Self { daemon, paths }, listener)
     }
 
-    fn spawn_loops(daemon: Arc<Daemon>, listener: UnixListener) {
+    pub(crate) fn spawn_loops(daemon: Arc<Daemon>, listener: UnixListener) {
         let accept_d = Arc::clone(&daemon);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {

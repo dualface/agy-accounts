@@ -144,6 +144,8 @@ pub fn run(paths: Paths) -> Result<()> {
     if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    crate::service::record_pid(&lock)?;
     let sock = paths.socket();
     let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;

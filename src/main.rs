@@ -186,8 +186,14 @@ enum Cmd {
         json: bool,
     },
     /// Restart the daemon, or start it if stopped.
+    #[command(
+        long_about = "Restart the daemon, or start it if stopped.\n\n\
+            Ends a daemon that no longer responds and starts a new one. Refuses\n\
+            while agy instances are running, or cannot be ruled out, unless\n\
+            --force is given; forcing interrupts those instances."
+    )]
     Restart {
-        /// Stop even with active instances. Interrupts their shared state handling.
+        /// Restart even with active instances. Interrupts their shared state handling.
         #[arg(long)]
         force: bool,
         /// Print machine-readable JSON.
@@ -197,7 +203,8 @@ enum Cmd {
     /// Stop the daemon.
     #[command(
         long_about = "Stop the daemon.\n\n\
-            Refuses while agy instances are running unless --force is given;\n\
+            Ends a daemon that no longer responds. Refuses while agy instances\n\
+            are running, or cannot be ruled out, unless --force is given;\n\
             forcing interrupts shared state handling for those instances.",
         after_help = STOP_EXAMPLES
     )]
@@ -504,11 +511,13 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
 }
 
 fn stop(paths: &Paths, force: bool, as_json: bool) -> Result<i32> {
-    let (ok, message) = match request(paths, &Request::Stop { force })? {
-        None => (true, "daemon was not running".to_string()),
-        Some(Response::Stopping) => (true, "daemon stopped".to_string()),
-        Some(Response::Error { message }) => (false, message),
-        Some(other) => bail!("unexpected daemon reply: {other:?}"),
+    let (ok, message) = match service::stop(paths, force) {
+        Ok(service::Stopped::NotRunning) => (true, "daemon was not running".to_string()),
+        Ok(service::Stopped::Gracefully) => (true, "daemon stopped".to_string()),
+        Ok(service::Stopped::Killed(pid)) => {
+            (true, format!("ended unresponsive daemon (pid {pid})"))
+        }
+        Err(e) => (false, format!("{e:#}")),
     };
     if as_json {
         println!(

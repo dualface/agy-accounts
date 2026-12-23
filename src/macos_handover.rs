@@ -177,6 +177,7 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
     ensure!(snap.version == STATE_VERSION, "incompatible handover state");
     let listener = UnixListener::from(inherit(snap.listener_fd)?);
     let lock_fd = inherit(snap.lock_fd)?;
+    crate::service::record_pid(&lock_fd)?;
     let mut streams = Vec::new();
     for (&id, &fd) in &snap.conns {
         streams.push((id, UnixStream::from(inherit(fd)?)));
