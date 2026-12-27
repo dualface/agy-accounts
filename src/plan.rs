@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::paths::Paths;
 
 pub const DEFAULT: &str = "1x";
+const DEFAULT_MIN_WEEKLY: f64 = 5.0;
 const FILE: &str = "plan";
 const MAX_CHARS: usize = 32;
 
@@ -31,21 +32,21 @@ impl PlanConfig {
         plans.insert(
             "20x".to_string(),
             PlanPolicy {
-                min_weekly: 0.0,
+                min_weekly: DEFAULT_MIN_WEEKLY,
                 task_5h: 10.0,
             },
         );
         plans.insert(
             "5x".to_string(),
             PlanPolicy {
-                min_weekly: 0.0,
+                min_weekly: DEFAULT_MIN_WEEKLY,
                 task_5h: 40.0,
             },
         );
         plans.insert(
             DEFAULT.to_string(),
             PlanPolicy {
-                min_weekly: 0.0,
+                min_weekly: DEFAULT_MIN_WEEKLY,
                 task_5h: 100.0,
             },
         );
@@ -115,7 +116,7 @@ pub fn parse_config(text: &str) -> Result<PlanConfig> {
         let base = cfg.plans.get(&name).copied();
         let min_weekly = match override_policy.min_weekly {
             Some(v) => v,
-            None => base.map_or(0.0, |b| b.min_weekly),
+            None => base.map_or(DEFAULT_MIN_WEEKLY, |b| b.min_weekly),
         };
         let task_5h = match override_policy.task_5h {
             Some(v) => v,
@@ -221,16 +222,23 @@ mod tests {
         let p = temp_paths("cfg");
         let cfg = load_config(&p).unwrap();
         assert_eq!(
+            cfg.get(DEFAULT),
+            Some(PlanPolicy {
+                min_weekly: 5.0,
+                task_5h: 100.0
+            })
+        );
+        assert_eq!(
             cfg.get("20x"),
             Some(PlanPolicy {
-                min_weekly: 0.0,
+                min_weekly: 5.0,
                 task_5h: 10.0
             })
         );
         assert_eq!(
             cfg.get("5x"),
             Some(PlanPolicy {
-                min_weekly: 0.0,
+                min_weekly: 5.0,
                 task_5h: 40.0
             })
         );
@@ -238,21 +246,25 @@ mod tests {
         fs::create_dir_all(&p.root).unwrap();
         fs::write(
             p.config(),
-            r#"{"plans":{"20x":{"min_weekly":5,"task_5h":12.5},"pro":{"min_weekly":10,"task_5h":25}}}"#,
+            r#"{"plans":{
+                "20x":{"min_weekly":0,"task_5h":12.5},
+                "pro":{"min_weekly":10,"task_5h":25},
+                "custom":{"task_5h":20}
+            }}"#,
         )
         .unwrap();
         let cfg = load_config(&p).unwrap();
         assert_eq!(
             cfg.get("20x"),
             Some(PlanPolicy {
-                min_weekly: 5.0,
+                min_weekly: 0.0,
                 task_5h: 12.5
             })
         );
         assert_eq!(
             cfg.get("5x"),
             Some(PlanPolicy {
-                min_weekly: 0.0,
+                min_weekly: 5.0,
                 task_5h: 40.0
             })
         );
@@ -263,6 +275,7 @@ mod tests {
                 task_5h: 25.0
             })
         );
+        assert_eq!(cfg.get("custom").unwrap().min_weekly, 5.0);
         fs::remove_dir_all(&p.home).unwrap();
     }
 

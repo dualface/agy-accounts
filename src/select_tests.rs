@@ -51,6 +51,7 @@ fn resolved_gemini() -> ResolvedModel {
 #[test]
 fn threshold_boundaries_and_rounding_vs_raw_fraction() {
     let now = ts("2026-12-19T10:00:00Z");
+    let default_policy = PlanConfig::defaults().get("20x").unwrap();
     let p20 = PlanPolicy {
         min_weekly: 0.0,
         task_5h: 10.0,
@@ -77,10 +78,13 @@ fn threshold_boundaries_and_rounding_vs_raw_fraction() {
     };
 
     let inputs = vec![
-        mk(1, p20, 0.0, 0.8, 0.0),        // weekly == 0 rejected even with min_weekly == 0
-        mk(2, p20, 0.5, 0.099, 0.0),      // 9.9% displays as 10% -> still rejected
+        mk(1, p20, 0.0, 0.8, 0.0), // weekly == 0 rejected even with min_weekly == 0
+        mk(2, p20, 0.5, 0.099, 0.0), // 9.9% displays as 10% -> still rejected
         mk(3, p_min14, 0.1399, 0.8, 0.0), // 13.99% displays as 14% -> rejected
-        mk(4, p20, 0.004, 0.30, 20.0),    // 0.4% > 0 and 30% - 20% == 10% -> eligible
+        mk(4, p20, 0.004, 0.30, 20.0), // 0.4% > 0 and 30% - 20% == 10% -> eligible
+        // 4.99% rounds to 5% but is below the default minimum.
+        mk(5, default_policy, 0.0499, 0.8, 0.0),
+        mk(6, default_policy, 0.05, 0.8, 0.0),
     ];
     let report = evaluate(&resolved_gemini(), &inputs, now);
     assert_eq!(report.selected.as_ref().map(|s| s.account), Some(4));
@@ -88,6 +92,8 @@ fn threshold_boundaries_and_rounding_vs_raw_fraction() {
     assert!(!report.candidates[1].eligible);
     assert!(!report.candidates[2].eligible);
     assert!(report.candidates[3].eligible);
+    assert!(!report.candidates[4].eligible);
+    assert!(report.candidates[5].eligible);
 }
 
 #[test]
