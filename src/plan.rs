@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::paths::Paths;
 
 pub const DEFAULT: &str = "1x";
-const DEFAULT_MIN_WEEKLY: f64 = 5.0;
+const CUSTOM_MIN_WEEKLY: f64 = 5.0;
 const FILE: &str = "plan";
 const MAX_CHARS: usize = 32;
 
@@ -32,21 +32,21 @@ impl PlanConfig {
         plans.insert(
             "20x".to_string(),
             PlanPolicy {
-                min_weekly: DEFAULT_MIN_WEEKLY,
+                min_weekly: 5.0,
                 task_5h: 10.0,
             },
         );
         plans.insert(
             "5x".to_string(),
             PlanPolicy {
-                min_weekly: DEFAULT_MIN_WEEKLY,
+                min_weekly: 10.0,
                 task_5h: 40.0,
             },
         );
         plans.insert(
             DEFAULT.to_string(),
             PlanPolicy {
-                min_weekly: DEFAULT_MIN_WEEKLY,
+                min_weekly: 20.0,
                 task_5h: 100.0,
             },
         );
@@ -116,7 +116,7 @@ pub fn parse_config(text: &str) -> Result<PlanConfig> {
         let base = cfg.plans.get(&name).copied();
         let min_weekly = match override_policy.min_weekly {
             Some(v) => v,
-            None => base.map_or(DEFAULT_MIN_WEEKLY, |b| b.min_weekly),
+            None => base.map_or(CUSTOM_MIN_WEEKLY, |b| b.min_weekly),
         };
         let task_5h = match override_policy.task_5h {
             Some(v) => v,
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(
             cfg.get(DEFAULT),
             Some(PlanPolicy {
-                min_weekly: 5.0,
+                min_weekly: 20.0,
                 task_5h: 100.0
             })
         );
@@ -238,7 +238,7 @@ mod tests {
         assert_eq!(
             cfg.get("5x"),
             Some(PlanPolicy {
-                min_weekly: 5.0,
+                min_weekly: 10.0,
                 task_5h: 40.0
             })
         );
@@ -248,6 +248,7 @@ mod tests {
             p.config(),
             r#"{"plans":{
                 "20x":{"min_weekly":0,"task_5h":12.5},
+                "5x":{"task_5h":35},
                 "pro":{"min_weekly":10,"task_5h":25},
                 "custom":{"task_5h":20}
             }}"#,
@@ -264,8 +265,8 @@ mod tests {
         assert_eq!(
             cfg.get("5x"),
             Some(PlanPolicy {
-                min_weekly: 5.0,
-                task_5h: 40.0
+                min_weekly: 10.0,
+                task_5h: 35.0
             })
         );
         assert_eq!(

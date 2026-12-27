@@ -270,8 +270,10 @@ enum Cmd {
     /// Set, show or clear an account's subscription plan.
     #[command(
         long_about = "Configure an account's subscription plan for `agyc` auto-selection.\n\n\
-            Unset and cleared plans default to 1x. All plans default to min_weekly 5%.\n\
-            Built-in task_5h thresholds: 1x 100%, 20x 10%, 5x 40%.\n\
+            Unset and cleared plans default to 1x.\n\
+            Built-in min_weekly thresholds: 1x 20%, 5x 10%, 20x 5%.\n\
+            Built-in task_5h thresholds: 1x 100%, 5x 40%, 20x 10%.\n\
+            Custom plans default to min_weekly 5%.\n\
             Override thresholds or add custom plans in\n\
             ~/.agy-accounts/config.json. Stored in ~/.agy-accounts/<N>/plan.",
         after_help = PLAN_EXAMPLES
