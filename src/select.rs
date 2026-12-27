@@ -313,11 +313,13 @@ pub fn evaluate(
                 if w_pct <= 0.0 {
                     "weekly quota exhausted (0%)".to_string()
                 } else {
-                    format!(
-                        "weekly {} below minimum {}",
-                        format_pct(w_pct),
-                        format_pct(policy.min_weekly)
-                    )
+                    let remaining = format_pct(w_pct);
+                    let minimum = format_pct(policy.min_weekly);
+                    if remaining == minimum {
+                        format!("weekly quota below minimum {}%", policy.min_weekly)
+                    } else {
+                        format!("weekly {remaining} below minimum {minimum}")
+                    }
                 }
             } else if input.reserved_5h_pct > 0.0 {
                 let avail = (f_pct - input.reserved_5h_pct).max(0.0);

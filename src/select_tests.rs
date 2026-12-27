@@ -93,6 +93,7 @@ fn threshold_boundaries_and_rounding_vs_raw_fraction() {
     assert!(!report.candidates[2].eligible);
     assert!(report.candidates[3].eligible);
     assert!(!report.candidates[4].eligible);
+    assert_eq!(report.candidates[4].reason, "weekly quota below minimum 5%");
     assert!(report.candidates[5].eligible);
 }
 
