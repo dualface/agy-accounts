@@ -65,6 +65,7 @@ const ABOUT: &str = "Run agy under several accounts at once with shared conversa
 const LONG_ABOUT: &str = "Run agy with a private Gemini directory and file-based login per account.
 Share conversations and plugins, and merge settings, keybindings and history.
 Use agy-<N> to choose an account or agyc to select by plan and quota.
+Run agyc --version to query agy directly without selecting an account.
 Requires agy with --gemini_dir and AGY_CLI_FORCE_FILE_TOKEN_STORAGE support.
 Compatible upgrades keep sessions running. For older or incompatible daemons,
 wait for sessions to finish, then run agy-accounts stop once.";
@@ -86,7 +87,8 @@ stale settings.
 
 Invoke through a symlink named agy-<N> to run as account N, or agyc to
 automatically choose an eligible account by subscription plan and quota
-(see `agy-accounts link`); all arguments are passed to agy unchanged.";
+(see `agy-accounts link`); all arguments are passed to agy unchanged.
+Run agyc --version to query agy directly without selecting an account.";
 
 const RUN_EXAMPLES: &str = "\
 Examples:

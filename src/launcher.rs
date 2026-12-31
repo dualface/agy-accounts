@@ -299,6 +299,10 @@ pub(crate) fn run_with_backend(
 }
 
 pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
+    if agy_args == ["--version"] {
+        return Err(Command::new(agy_binary(paths)?).arg("--version").exec())
+            .context("exec agy --version");
+    }
     if let Some(cur) = env::var_os(ACCOUNT_ENV) {
         bail!(
             "already inside an agy-accounts session (account {}); nested launches are not supported",

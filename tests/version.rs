@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agy-accounts");
@@ -26,6 +28,42 @@ fn version_identifies_the_checked_out_commit() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+}
+
+#[test]
+fn agyc_forwards_only_a_standalone_version_probe_without_an_account() {
+    let home = std::env::temp_dir().join(format!("agyc-version-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let agy = home.join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = --version ] || exit 2
+echo 'agy 1.2.3'
+exit "${PROBE_EXIT:-0}"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.arg0("agyc")
+        .env("HOME", &home)
+        .env("AGY_BIN", &agy)
+        .env_remove("AGY_ACCOUNT")
+        .env_remove("PROBE_EXIT")
+        .arg("--version");
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"agy 1.2.3\n");
+    assert!(out.stderr.is_empty());
+    assert!(!home.join(".agy-accounts").exists());
+
+    let failed = cmd.env("PROBE_EXIT", "17").output().unwrap();
+    assert_eq!(failed.status.code(), Some(17));
+
+    let mixed = cmd.env("AGY_ACCOUNT", "1").arg("extra").output().unwrap();
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("nested launches"));
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
