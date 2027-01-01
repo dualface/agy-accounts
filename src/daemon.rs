@@ -216,12 +216,12 @@ fn serve(daemon: Arc<Daemon>, listener: ipc::Listener) -> Result<()> {
 }
 
 impl Daemon {
-    pub(crate) fn run_usage_poll(&self, account: u32) -> Result<Vec<usage::Group>> {
+    pub(crate) fn run_usage_poll(&self, account: u32, timeout: Duration) -> Result<Vec<usage::Group>> {
         #[cfg(test)]
         if let Some(poller) = &self.test_poller {
             return poller(account);
         }
-        usage::run_usage(self, account)
+        usage::run_usage(self, account, timeout)
     }
 
     fn refresh_if_needed(&self, cfg: &PlanConfig, group: ModelGroup) -> Result<()> {
@@ -687,7 +687,7 @@ impl Daemon {
         let _ = self.poll_wake.1.wait_timeout_while(guard, timeout, |w| !*w);
     }
 
-    fn wake_poller(&self) {
+    pub(crate) fn wake_poller(&self) {
         *self.poll_wake.0.lock().unwrap() = true;
         self.poll_wake.1.notify_one();
     }

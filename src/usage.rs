@@ -3,9 +3,12 @@
 //!
 //! The daemon polls one account at a time, `GAP` apart. A new round starts
 //! `ACTIVE_ROUND` after the previous one while any agy process is running,
-//! and `IDLE_ROUND` after it otherwise. Each account keeps its latest result in `usage.json` (with
-//! the last successful data even when the latest poll failed) and every poll
-//! in `usage-history.jsonl`, trimmed to `HISTORY_KEEP`.
+//! and `IDLE_ROUND` after it otherwise. Transient network or timeout errors
+//! use bounded fast inline retries within the single-poll timeout budget and
+//! per-account exponential backoff retries in `poll_loop` before falling back
+//! to the regular round cadence. Each account keeps its latest result in
+//! `usage.json` (with the last successful data even when the latest poll
+//! failed) and every poll in `usage-history.jsonl`, trimmed to `HISTORY_KEEP`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -15,8 +18,17 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 mod refresh;
+mod retry;
 pub use refresh::RefreshCoordinator;
 pub(crate) use refresh::RefreshProgress;
+#[cfg(test)]
+pub(crate) use retry::RetryPolicy;
+use retry::{
+    PollOutcome, RetryScheduler, apply_poll_outcome, is_retryable_network_error,
+    run_usage_with_retry,
+};
+#[cfg(not(test))]
+use retry::RetryPolicy;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,8 +47,6 @@ use crate::select::ModelGroup;
 const ACTIVE_ROUND: i64 = 300;
 const IDLE_ROUND: i64 = 900;
 const NO_ACCOUNTS_RECHECK: Duration = Duration::from_secs(900);
-const GAP: Duration = Duration::from_secs(30);
-const POLL_TIMEOUT: Duration = Duration::from_secs(90);
 const HISTORY_KEEP_SECS: i64 = 7 * 24 * 3600;
 const LATEST: &str = "usage.json";
 const HISTORY: &str = "usage-history.jsonl";
@@ -226,7 +236,7 @@ fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Result<Command> {
     Ok(child)
 }
 
-pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
+pub(crate) fn run_usage(d: &Daemon, account: u32, timeout: Duration) -> Result<Vec<Group>> {
     let paths = &d.paths;
     let dir = paths.account(account).dir;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -255,7 +265,7 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let deadline = Instant::now() + POLL_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break st;
@@ -263,7 +273,7 @@ pub(crate) fn run_usage(d: &Daemon, account: u32) -> Result<Vec<Group>> {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("usage poll timed out after {}s", POLL_TIMEOUT.as_secs());
+            bail!("usage poll timed out after {}s", timeout.as_secs());
         }
         thread::sleep(Duration::from_millis(200));
     };
@@ -521,29 +531,74 @@ fn publish_for_login(
 
 #[cfg(all(test, unix))]
 pub(crate) fn poll_pending_batch(d: &Daemon) {
+    poll_pending_batch_with_policy(d, &RetryPolicy::DEFAULT);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn poll_pending_batch_with_policy(d: &Daemon, policy: &RetryPolicy) {
     d.wait_poll_wake(Duration::from_secs(5));
     while let Some(account) = d.refresh.pop_pending() {
-        poll_one(d, account);
+        poll_one(d, account, true, policy);
     }
 }
 
-fn poll_one(d: &Daemon, account: u32) {
+fn login_unchanged(store: &Path, initial_login: &LoginVersion) -> bool {
+    login_version(store).is_ok_and(|current| &current == initial_login)
+}
+
+fn poll_one(
+    d: &Daemon,
+    account: u32,
+    allow_inline_retry: bool,
+    policy: &RetryPolicy,
+) -> PollOutcome {
     // Darwin cannot reattach a child poll after exec. Finish publishing
     // the result (including reservation coverage) before handing over.
     #[cfg(target_os = "macos")]
     let _poll = d.spawn_lock.read().unwrap();
-    let recorded = login_version(&d.paths.account(account).store).and_then(|login| {
+    let store = d.paths.account(account).store;
+    let mut outcome = PollOutcome::NonRetryableError;
+    let recorded = login_version(&store).and_then(|login| {
         let committed = d.reservations.lock().unwrap().committed_ids(account);
-        let result = d.run_usage_poll(account);
-        if let Err(e) = &result {
-            log!("account {account}: usage poll failed: {e:#}");
+        let result = run_usage_with_retry(
+            account,
+            allow_inline_retry,
+            policy,
+            || login_unchanged(&store, &login),
+            |timeout| d.run_usage_poll(account, timeout),
+        );
+        match &result {
+            Ok(_) => outcome = PollOutcome::Succeeded,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log!("account {account}: usage poll failed: {msg}");
+                if is_retryable_network_error(&msg) {
+                    outcome = PollOutcome::RetryableNetworkError;
+                }
+            }
         }
         publish_for_login(d, account, &committed, result, login)
     });
-    if let Err(e) = &recorded {
-        log!("account {account}: cannot record usage: {e:#}");
+    match &recorded {
+        Ok(snapshot) => {
+            if !snapshot.record.ok {
+                let retryable = snapshot
+                    .record
+                    .error
+                    .as_deref()
+                    .is_some_and(is_retryable_network_error);
+                if !retryable {
+                    outcome = PollOutcome::NonRetryableError;
+                }
+            }
+        }
+        Err(e) => {
+            log!("account {account}: cannot record usage: {e:#}");
+            outcome = PollOutcome::NonRetryableError;
+        }
     }
     d.refresh.finish(account, recorded);
+    outcome
 }
 
 fn trim_history(path: &Path) -> Result<()> {
@@ -623,20 +678,51 @@ fn agy_running(paths: &Paths) -> bool {
 }
 
 /// Daemon thread: poll every logged-in account, one at a time, while also
-/// serving urgent on-demand refreshes immediately.
+/// serving urgent on-demand refreshes immediately and backing off failed
+/// network polls without waiting for the next full round.
 pub fn poll_loop(d: Arc<Daemon>) {
+    poll_loop_with_policy(d, RetryPolicy::DEFAULT);
+}
+
+#[cfg(test)]
+fn test_poller_stopped(d: &Daemon) -> bool {
+    d.test_handover_stopped
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn test_poller_stopped(_d: &Daemon) -> bool {
+    false
+}
+
+pub(crate) fn poll_loop_with_policy(d: Arc<Daemon>, policy: RetryPolicy) {
+    let mut retries = RetryScheduler::new(policy.backoff_delays);
     loop {
+        if test_poller_stopped(&d) {
+            return;
+        }
         if let Some(urgent) = d.refresh.pop_pending() {
-            poll_one(&d, urgent);
+            let outcome = poll_one(&d, urgent, true, &policy);
+            apply_poll_outcome(&mut retries, urgent, outcome, true);
             continue;
         }
         d.clear_poll_wake();
+        if test_poller_stopped(&d) {
+            return;
+        }
         if d.refresh.has_pending() {
             continue;
         }
         let accounts = accounts(&d.paths);
+        retries.retain_accounts(&accounts);
         if accounts.is_empty() {
             d.wait_poll_wake(NO_ACCOUNTS_RECHECK);
+            continue;
+        }
+        if let Some(retry_account) = retries.pop_due(Instant::now()) {
+            d.refresh.begin_background(retry_account);
+            let outcome = poll_one(&d, retry_account, false, &policy);
+            apply_poll_outcome(&mut retries, retry_account, outcome, false);
             continue;
         }
         let now = Timestamp::now().as_second();
@@ -646,34 +732,80 @@ pub fn poll_loop(d: Arc<Daemon>) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let active = || d.shared.total_instances() > 0;
         if let Next::Wait(secs) = next_round(now, last, active) {
-            d.wait_poll_wake(Duration::from_secs(secs as u64));
+            let round_wait = Duration::from_secs(secs as u64);
+            let wait = retries
+                .time_until_next(Instant::now())
+                .map_or(round_wait, |retry_wait| round_wait.min(retry_wait));
+            d.wait_poll_wake(wait);
             continue;
         }
         let mut polled_this_round = HashSet::new();
-        for (i, account) in accounts.iter().enumerate() {
+        for (i, &account) in accounts.iter().enumerate() {
+            if test_poller_stopped(&d) {
+                return;
+            }
             while let Some(urgent) = d.refresh.pop_pending() {
-                poll_one(&d, urgent);
+                let outcome = poll_one(&d, urgent, true, &policy);
+                apply_poll_outcome(&mut retries, urgent, outcome, true);
                 polled_this_round.insert(urgent);
             }
-            if polled_this_round.contains(account) {
+            if polled_this_round.contains(&account) {
                 continue;
             }
             if i > 0 {
-                d.clear_poll_wake();
-                if !d.refresh.has_pending() {
-                    d.wait_poll_wake(GAP);
+                let gap_deadline = Instant::now() + policy.round_gap;
+                loop {
+                    if test_poller_stopped(&d) {
+                        return;
+                    }
+                    while let Some(urgent) = d.refresh.pop_pending() {
+                        let outcome = poll_one(&d, urgent, true, &policy);
+                        apply_poll_outcome(&mut retries, urgent, outcome, true);
+                        polled_this_round.insert(urgent);
+                    }
+                    if polled_this_round.contains(&account) {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= gap_deadline {
+                        break;
+                    }
+                    if let Some(retry_account) = retries.pop_due(now) {
+                        if !self::accounts(&d.paths).contains(&retry_account) {
+                            retries.on_non_retryable(retry_account);
+                            continue;
+                        }
+                        d.refresh.begin_background(retry_account);
+                        let outcome = poll_one(&d, retry_account, false, &policy);
+                        apply_poll_outcome(&mut retries, retry_account, outcome, false);
+                        polled_this_round.insert(retry_account);
+                        continue;
+                    }
+                    d.clear_poll_wake();
+                    if test_poller_stopped(&d) {
+                        return;
+                    }
+                    if d.refresh.has_pending() {
+                        continue;
+                    }
+                    let remaining_gap = gap_deadline.saturating_duration_since(Instant::now());
+                    if remaining_gap.is_zero() {
+                        break;
+                    }
+                    let wait = retries
+                        .time_until_next(Instant::now())
+                        .map_or(remaining_gap, |retry_wait| remaining_gap.min(retry_wait));
+                    d.wait_poll_wake(wait);
                 }
-                while let Some(urgent) = d.refresh.pop_pending() {
-                    poll_one(&d, urgent);
-                    polled_this_round.insert(urgent);
-                }
-                if polled_this_round.contains(account) {
+                if polled_this_round.contains(&account) {
                     continue;
                 }
             }
-            d.refresh.begin_background(*account);
-            poll_one(&d, *account);
-            polled_this_round.insert(*account);
+            d.refresh.begin_background(account);
+            let allow_inline = !retries.is_exhausted(account);
+            let outcome = poll_one(&d, account, allow_inline, &policy);
+            apply_poll_outcome(&mut retries, account, outcome, false);
+            polled_this_round.insert(account);
         }
     }
 }

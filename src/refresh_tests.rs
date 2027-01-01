@@ -325,3 +325,336 @@ fn batch_rechecks_earlier_logins_after_the_last_poll() {
     assert_eq!(print_usage(&paths, &rows, true, true, true).unwrap(), 1);
     fs::remove_dir_all(paths.home).unwrap();
 }
+
+fn spawn_test_poller(
+    daemon: Arc<Daemon>,
+    listener: UnixListener,
+    policy: usage::RetryPolicy,
+) -> (thread::JoinHandle<()>, Arc<Daemon>) {
+    let accept_d = Arc::clone(&daemon);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let d = Arc::clone(&accept_d);
+            thread::spawn(move || {
+                let _ = d.serve_conn(crate::ipc::Stream::from_unix_stream(stream));
+            });
+        }
+    });
+    let poll_d = Arc::clone(&daemon);
+    let handle = thread::spawn(move || usage::poll_loop_with_policy(poll_d, policy));
+    (handle, daemon)
+}
+
+fn stop_test_poller(daemon: &Daemon, handle: thread::JoinHandle<()>) {
+    daemon
+        .test_handover_stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    daemon.wake_poller();
+    handle.join().unwrap();
+}
+
+#[test]
+fn inline_retry_recovers_urgent_refresh_and_publishes_once() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(15)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(100),
+        inline_delays: &INLINE,
+        backoff_delays: &[],
+        round_gap: Duration::from_millis(20),
+    };
+    let paths = temp_paths("inline-ok");
+    mark_logged_in(&paths, 1);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n < 3 {
+                anyhow::bail!(
+                    r#"Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
+                );
+            }
+            Ok(full_groups(0.5, 0.8, 0.9, 1.0))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let server = Arc::clone(&td.daemon);
+    let handler = thread::spawn(move || {
+        server.serve_conn(crate::ipc::Stream::from_unix_stream(
+            listener.accept().unwrap().0,
+        ))
+    });
+    let poller = thread::spawn(move || usage::poll_pending_batch_with_policy(&td.daemon, &policy));
+    let rows = refresh_usage(&paths, Some(1)).unwrap();
+    handler.join().unwrap().unwrap();
+    poller.join().unwrap();
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(rows[0].1.as_ref().unwrap().ok);
+    assert!(usage::load(&paths, 1).unwrap().ok);
+    let history = fs::read_to_string(paths.account(1).dir.join("usage-history.jsonl")).unwrap();
+    assert_eq!(history.lines().count(), 1);
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn inline_retry_aborts_when_login_changes_during_network_failure() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(15)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(100),
+        inline_delays: &INLINE,
+        backoff_delays: &[],
+        round_gap: Duration::from_millis(20),
+    };
+    let paths = temp_paths("inline-login");
+    mark_logged_in(&paths, 1);
+    write_usage(&paths, &fresh_record(1, full_groups(0.6, 1.0, 0.7, 1.0)));
+    let store = paths.account(1).store;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            fs::write(store.join("new"), b"tok2").unwrap();
+            fs::rename(store.join("new"), store.join(usage::UNIFIED_TOKEN_FILE)).unwrap();
+            anyhow::bail!(
+                r#"Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF"#
+            );
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let server = Arc::clone(&td.daemon);
+    let handler = thread::spawn(move || {
+        server.serve_conn(crate::ipc::Stream::from_unix_stream(
+            listener.accept().unwrap().0,
+        ))
+    });
+    let poller = thread::spawn(move || usage::poll_pending_batch_with_policy(&td.daemon, &policy));
+    let rows = refresh_usage(&paths, Some(1)).unwrap();
+    handler.join().unwrap().unwrap();
+    poller.join().unwrap();
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    let rec = rows[0].1.as_ref().unwrap();
+    assert!(!rec.ok);
+    assert!(rec.error.as_deref().unwrap().contains("login changed"));
+    assert!(rec.groups.is_empty());
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn poll_loop_retries_network_failure_with_backoff_and_exhausts_without_inline_stacking() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(5)];
+    static BACKOFF: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(30)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(50),
+        inline_delays: &INLINE,
+        backoff_delays: &BACKOFF,
+        round_gap: Duration::from_millis(20),
+    };
+    // Part 1: recovers on 2nd background retry (3 initial attempts + 2 background retries = 5).
+    let paths = temp_paths("backoff-ok");
+    mark_logged_in(&paths, 1);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n < 5 {
+                anyhow::bail!("retrieving quota summary: context deadline exceeded");
+            }
+            Ok(full_groups(0.4, 0.9, 0.5, 1.0))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller, daemon) = spawn_test_poller(Arc::clone(&td.daemon), listener, policy);
+    assert!(wait_until(Duration::from_secs(2), || {
+        usage::load(&paths, 1).is_some_and(|r| r.ok)
+    }));
+    assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    stop_test_poller(&daemon, poller);
+    fs::remove_dir_all(paths.home).unwrap();
+
+    // Part 2: persistent network failure stops after 3 initial + 2 background retries = 5
+    // (does not spin or wait on extra inline retries during background backoff).
+    let paths2 = temp_paths("backoff-exhaust");
+    mark_logged_in(&paths2, 1);
+    let attempts2 = Arc::new(AtomicUsize::new(0));
+    let calls2 = Arc::clone(&attempts2);
+    let (td2, listener2) = TestDaemon::prepare(
+        paths2.clone(),
+        Some(Arc::new(move |_| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("timed out waiting for authentication");
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller2, daemon2) = spawn_test_poller(Arc::clone(&td2.daemon), listener2, policy);
+    assert!(wait_until(Duration::from_secs(2), || {
+        attempts2.load(Ordering::SeqCst) == 5
+    }));
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(attempts2.load(Ordering::SeqCst), 5);
+    stop_test_poller(&daemon2, poller2);
+    fs::remove_dir_all(paths2.home).unwrap();
+}
+
+#[test]
+fn urgent_refresh_wakes_poll_loop_during_backoff_and_clears_retry() {
+    static BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(120)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(50),
+        inline_delays: &[],
+        backoff_delays: &BACKOFF,
+        round_gap: Duration::from_millis(20),
+    };
+    let paths = temp_paths("backoff-wake");
+    mark_logged_in(&paths, 1);
+    mark_logged_in(&paths, 2);
+    // Account 2 is already fresh; account 1 has no record so the first round polls it and fails.
+    write_usage(&paths, &fresh_record(2, full_groups(0.8, 0.9, 0.8, 0.9)));
+    let a1_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&a1_calls);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |n| {
+            if n == 1 && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!(
+                    r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
+                );
+            }
+            Ok(full_groups(0.7, 0.8, 0.7, 0.8))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller, daemon) = spawn_test_poller(Arc::clone(&td.daemon), listener, policy);
+    assert!(wait_until(Duration::from_secs(2), || {
+        usage::load(&paths, 1).is_some_and(|r| !r.ok)
+    }));
+    // Now poll_loop is sleeping on the 60s backoff; urgent refresh must wake immediately.
+    let started = Instant::now();
+    let rows = refresh_usage(&paths, Some(1)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(rows[0].1.as_ref().unwrap().ok);
+    assert!(usage::load(&paths, 1).unwrap().ok);
+    stop_test_poller(&daemon, poller);
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn multi_account_round_runs_due_retry_during_gap_and_skips_non_network_retry() {
+    static BACKOFF: [Duration; 2] = [Duration::from_millis(25), Duration::from_millis(50)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(50),
+        inline_delays: &[],
+        backoff_delays: &BACKOFF,
+        round_gap: Duration::from_millis(120),
+    };
+    let paths = temp_paths("gap-retry");
+    for n in 1..=3 {
+        mark_logged_in(&paths, n);
+    }
+    let events = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let ev = Arc::clone(&events);
+    let a1_calls = Arc::new(AtomicUsize::new(0));
+    let a1 = Arc::clone(&a1_calls);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |n| {
+            ev.lock().unwrap().push(n);
+            match n {
+                1 if a1.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    anyhow::bail!(
+                        r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
+                    );
+                }
+                2 => anyhow::bail!("Please sign in to view account usage"),
+                _ => Ok(full_groups(0.5, 0.5, 0.5, 0.5)),
+            }
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller, daemon) = spawn_test_poller(Arc::clone(&td.daemon), listener, policy);
+    assert!(wait_until(Duration::from_secs(3), || {
+        usage::load(&paths, 3).is_some_and(|r| r.ok)
+    }));
+    // Wait past account 2's would-be retry window to confirm non-network errors do not retry.
+    thread::sleep(Duration::from_millis(80));
+    stop_test_poller(&daemon, poller);
+
+    let seq = events.lock().unwrap().clone();
+    // Account 1 fails, retries during the gap before account 2, then accounts 2 and 3 run.
+    assert_eq!(seq, vec![1, 1, 2, 3]);
+    assert!(usage::load(&paths, 1).unwrap().ok);
+    assert!(!usage::load(&paths, 2).unwrap().ok);
+    assert!(usage::load(&paths, 3).unwrap().ok);
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn background_retry_deduplicates_with_concurrent_refresh() {
+    static BACKOFF: [Duration; 1] = [Duration::from_millis(20)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(50),
+        inline_delays: &[],
+        backoff_delays: &BACKOFF,
+        round_gap: Duration::from_millis(20),
+    };
+    let paths = temp_paths("retry-dedup");
+    mark_logged_in(&paths, 1);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let (retry_started_tx, retry_started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                anyhow::bail!(
+                    r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
+                );
+            }
+            let _ = retry_started_tx.send(());
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))?;
+            Ok(full_groups(0.6, 0.7, 0.8, 0.9))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller, daemon) = spawn_test_poller(Arc::clone(&td.daemon), listener, policy);
+    retry_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    // A concurrent refresh joins the in-flight background retry instead of running a 3rd poll.
+    let cli_paths = paths.clone();
+    let refresh_thread = thread::spawn(move || refresh_usage(&cli_paths, Some(1)));
+    thread::sleep(Duration::from_millis(40));
+    release_tx.send(()).unwrap();
+
+    let rows = refresh_thread.join().unwrap().unwrap();
+    assert!(rows[0].1.as_ref().unwrap().ok);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    stop_test_poller(&daemon, poller);
+    fs::remove_dir_all(paths.home).unwrap();
+}

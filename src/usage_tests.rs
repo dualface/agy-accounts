@@ -255,3 +255,262 @@ fn windows_login_version_tracks_file_index_and_rejects_reparse_point() {
 
     crate::setup::remove_tree_with_junctions(&dir);
 }
+
+#[test]
+fn retryable_network_error_classification_covers_positive_and_negative_sets() {
+    let retryable = [
+        r#"Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#,
+        r#"Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF"#,
+        "unexpected EOF reading response body",
+        "usage poll timed out after 90s",
+        "timed out waiting for authentication",
+        "dial tcp 1.2.3.4:443: i/o timeout",
+        "retrieving quota summary: context deadline exceeded",
+        "request deadline exceeded",
+        "read tcp 10.0.0.1:12345->1.2.3.4:443: connection reset by peer",
+        "dial tcp 127.0.0.1:7890: connection refused",
+        "connection aborted by software",
+        "write tcp: broken pipe",
+        "use of closed network connection",
+        "lookup daily-cloudcode-pa.googleapis.com: no such host",
+        "temporary failure in name resolution",
+        "lookup api.example.com: server misbehaving",
+        "network is unreachable",
+        "host is unreachable",
+        "no route to host",
+        "network is down",
+        "net/http: TLS handshake timeout",
+        "remote error: tls: internal error",
+        "dial tcp: lookup failed",
+        "read tcp: transient reset",
+        "write tcp: transient failure",
+        "proxyconnect tcp: EOF",
+        "http2: client connection lost",
+        "stream error: stream ID 1; INTERNAL_ERROR",
+        "received GOAWAY from server",
+        "HTTP 429 error",
+        "HTTP 502 error",
+        "HTTP 503 error",
+        "HTTP 504 error",
+        "429 Too Many Requests",
+        "Bad Gateway",
+        "Service Unavailable",
+        "Gateway Timeout",
+    ];
+    for msg in retryable {
+        assert!(
+            is_retryable_network_error(msg),
+            "expected retryable network error: {msg}"
+        );
+    }
+
+    let non_retryable = [
+        "Please sign in to view account usage. Launch the CLI without arguments to sign in.",
+        "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.",
+        "oauth2: invalid_grant",
+        "401 Unauthorized",
+        "403 Forbidden",
+        "login changed during poll; retry refresh",
+        "start usage poll: No such file or directory (os error 2)",
+        "usage output is not JSON",
+        "usage output has no groups",
+        "group has no buckets",
+        "no output",
+        "invalid account directory: /tmp/x",
+        "missing account directory: /tmp/x",
+        "test poll failed",
+        "pid 15023 exited unexpectedly",
+        "",
+    ];
+    for msg in non_retryable {
+        assert!(
+            !is_retryable_network_error(msg),
+            "expected non-retryable error: {msg}"
+        );
+    }
+}
+
+#[test]
+fn inline_retry_recovers_on_network_error_with_tightened_budget() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(15), Duration::from_millis(20)];
+    let policy = RetryPolicy {
+        poll_timeout: Duration::from_millis(500),
+        min_retry_budget: Duration::from_millis(50),
+        inline_delays: &INLINE,
+        backoff_delays: &[],
+        round_gap: Duration::from_millis(10),
+    };
+    let mut budgets = Vec::new();
+    let result = run_usage_with_retry(
+        1,
+        true,
+        &policy,
+        || true,
+        |timeout| {
+            budgets.push(timeout);
+            if budgets.len() < 3 {
+                anyhow::bail!(r#"Post "https://example.invalid": EOF"#);
+            }
+            Ok(parse_usage(SAMPLE).unwrap())
+        },
+    );
+    assert!(result.is_ok());
+    assert_eq!(budgets.len(), 3);
+    assert_eq!(budgets[0], Duration::from_millis(500));
+    assert!(budgets[1] < budgets[0] && budgets[1] >= policy.min_retry_budget);
+    assert!(budgets[2] < budgets[1] && budgets[2] >= policy.min_retry_budget);
+}
+
+#[test]
+fn inline_retry_skips_when_budget_exhausted_or_non_retryable() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(20)];
+    let policy = RetryPolicy {
+        poll_timeout: Duration::from_millis(120),
+        min_retry_budget: Duration::from_millis(80),
+        inline_delays: &INLINE,
+        backoff_delays: &[],
+        round_gap: Duration::from_millis(10),
+    };
+    // Attempt 1 consumes 50ms -> remaining ~70ms < 20ms + 80ms -> no inline retry.
+    let mut calls = 0;
+    let err = run_usage_with_retry(
+        1,
+        true,
+        &policy,
+        || true,
+        |_| {
+            calls += 1;
+            thread::sleep(Duration::from_millis(50));
+            anyhow::bail!("usage poll timed out after 90s");
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(err.to_string().contains("timed out"));
+
+    // Non-retryable error never retries even with ample budget.
+    let mut auth_calls = 0;
+    let err = run_usage_with_retry(
+        1,
+        true,
+        &policy,
+        || true,
+        |_| {
+            auth_calls += 1;
+            anyhow::bail!("Please sign in to view account usage");
+        },
+    )
+    .unwrap_err();
+    assert_eq!(auth_calls, 1);
+    assert!(err.to_string().contains("Please sign in"));
+}
+
+#[test]
+fn inline_retry_stops_when_login_changes_before_or_during_backoff() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(15), Duration::from_millis(15)];
+    let policy = RetryPolicy {
+        poll_timeout: Duration::from_millis(500),
+        min_retry_budget: Duration::from_millis(50),
+        inline_delays: &INLINE,
+        backoff_delays: &[],
+        round_gap: Duration::from_millis(10),
+    };
+
+    // Login already changed when attempt 1 finishes: no sleep, no retry.
+    let mut calls = 0;
+    let _ = run_usage_with_retry(
+        1,
+        true,
+        &policy,
+        || false,
+        |_| {
+            calls += 1;
+            anyhow::bail!(r#"Get "https://example.invalid": EOF"#);
+        },
+    );
+    assert_eq!(calls, 1);
+
+    // Login unchanged before sleep, changes during sleep: second attempt skipped.
+    let mut checks = 0;
+    let mut calls2 = 0;
+    let _ = run_usage_with_retry(
+        1,
+        true,
+        &policy,
+        || {
+            checks += 1;
+            checks == 1
+        },
+        |_| {
+            calls2 += 1;
+            anyhow::bail!(r#"Get "https://example.invalid": EOF"#);
+        },
+    );
+    assert_eq!(checks, 2);
+    assert_eq!(calls2, 1);
+}
+
+#[test]
+fn retry_scheduler_backoff_exhaustion_reset_and_ordering() {
+    static BACKOFF: [Duration; 4] = [
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    ];
+    let mut sched = RetryScheduler::new(&BACKOFF);
+    let t0 = Instant::now();
+
+    assert_eq!(sched.on_network_failure(2, t0, false), Some(Duration::from_secs(15)));
+    assert_eq!(sched.on_network_failure(1, t0, false), Some(Duration::from_secs(15)));
+    assert_eq!(sched.time_until_next(t0), Some(Duration::from_secs(15)));
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(14)), None);
+    // Equal due times break ties by lowest account number.
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), Some(1));
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), Some(2));
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), None);
+
+    // Account 1 walks through 30s, 60s, 120s, then exhausts.
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(15), false),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(45)), Some(1));
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(45), false),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(105)), Some(1));
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(105), false),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(225)), Some(1));
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(225), false),
+        None
+    );
+    assert!(sched.is_exhausted(1));
+    // Regular failure while exhausted stays exhausted.
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(600), false),
+        None
+    );
+    assert!(sched.is_exhausted(1));
+    // Urgent refresh failure resets the backoff cycle.
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(610), true),
+        Some(Duration::from_secs(15))
+    );
+    assert!(!sched.is_exhausted(1));
+
+    // Success and non-retryable clear entries; retain_accounts drops logged-out accounts.
+    sched.on_success(1);
+    assert_eq!(sched.time_until_next(t0), None);
+    assert_eq!(sched.on_network_failure(3, t0, false), Some(Duration::from_secs(15)));
+    sched.on_non_retryable(3);
+    assert_eq!(sched.time_until_next(t0), None);
+    assert_eq!(sched.on_network_failure(4, t0, false), Some(Duration::from_secs(15)));
+    sched.retain_accounts(&[1, 2]);
+    assert_eq!(sched.time_until_next(t0), None);
+}
