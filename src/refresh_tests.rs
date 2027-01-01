@@ -359,6 +359,7 @@ fn inline_retry_recovers_urgent_refresh_and_publishes_once() {
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(2),
         min_retry_budget: Duration::from_millis(100),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &INLINE,
         backoff_delays: &[],
         round_gap: Duration::from_millis(20),
@@ -406,6 +407,7 @@ fn inline_retry_aborts_when_login_changes_during_network_failure() {
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(2),
         min_retry_budget: Duration::from_millis(100),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &INLINE,
         backoff_delays: &[],
         round_gap: Duration::from_millis(20),
@@ -455,6 +457,7 @@ fn poll_loop_retries_network_failure_with_backoff_and_exhausts_without_inline_st
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(2),
         min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &INLINE,
         backoff_delays: &BACKOFF,
         round_gap: Duration::from_millis(20),
@@ -515,6 +518,7 @@ fn urgent_refresh_wakes_poll_loop_during_backoff_and_clears_retry() {
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(2),
         min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &[],
         backoff_delays: &BACKOFF,
         round_gap: Duration::from_millis(20),
@@ -559,6 +563,7 @@ fn multi_account_round_runs_due_retry_during_gap_and_skips_non_network_retry() {
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(2),
         min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &[],
         backoff_delays: &BACKOFF,
         round_gap: Duration::from_millis(120),
@@ -611,6 +616,7 @@ fn background_retry_deduplicates_with_concurrent_refresh() {
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(2),
         min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &[],
         backoff_delays: &BACKOFF,
         round_gap: Duration::from_millis(20),
@@ -656,5 +662,195 @@ fn background_retry_deduplicates_with_concurrent_refresh() {
     assert!(rows[0].1.as_ref().unwrap().ok);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     stop_test_poller(&daemon, poller);
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn missing_agy_bin_with_503_path_does_not_retry_while_http_503_does() {
+    static INLINE: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(5)];
+    static BACKOFF: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(30)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(2),
+        min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
+        inline_delays: &INLINE,
+        backoff_delays: &BACKOFF,
+        round_gap: Duration::from_millis(20),
+    };
+
+    // Local launcher failure with "503" in AGY_BIN path: exactly 1 poll, no backoff retry.
+    let paths = temp_paths("local-503");
+    mark_logged_in(&paths, 1);
+    write_usage(&paths, &fresh_record(1, full_groups(0.5, 0.5, 0.5, 0.5)));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let (td, listener) = TestDaemon::prepare(
+        paths.clone(),
+        Some(Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("agy-accounts: AGY_BIN not found at /opt/agy-503/bin/agy");
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller, daemon) = spawn_test_poller(Arc::clone(&td.daemon), listener, policy);
+    let rows = refresh_usage(&paths, Some(1)).unwrap();
+    assert!(!rows[0].1.as_ref().unwrap().ok);
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    stop_test_poller(&daemon, poller);
+    fs::remove_dir_all(paths.home).unwrap();
+
+    // Real HTTP 503 error triggers inline + background backoff and recovers.
+    let paths2 = temp_paths("http-503");
+    mark_logged_in(&paths2, 1);
+    let attempts2 = Arc::new(AtomicUsize::new(0));
+    let calls2 = Arc::clone(&attempts2);
+    let (td2, listener2) = TestDaemon::prepare(
+        paths2.clone(),
+        Some(Arc::new(move |_| {
+            let n = calls2.fetch_add(1, Ordering::SeqCst) + 1;
+            if n < 4 {
+                anyhow::bail!("HTTP 503 error");
+            }
+            Ok(full_groups(0.6, 0.7, 0.8, 0.9))
+        })),
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let (poller2, daemon2) = spawn_test_poller(Arc::clone(&td2.daemon), listener2, policy);
+    assert!(wait_until(Duration::from_secs(2), || {
+        usage::load(&paths2, 1).is_some_and(|r| r.ok)
+    }));
+    assert_eq!(attempts2.load(Ordering::SeqCst), 4);
+    stop_test_poller(&daemon2, poller2);
+    fs::remove_dir_all(paths2.home).unwrap();
+}
+
+#[test]
+fn unresponsive_child_finishes_within_poll_timeout_budget_without_inline_retry() {
+    use std::process::{Command, Stdio};
+
+    static INLINE: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(10)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_millis(450),
+        min_retry_budget: Duration::from_millis(100),
+        finalize_margin: Duration::from_millis(150),
+        inline_delays: &INLINE,
+        backoff_delays: &[],
+        round_gap: Duration::from_millis(20),
+    };
+    let paths = temp_paths("child-bound");
+    mark_logged_in(&paths, 1);
+    let (td, _listener) = TestDaemon::prepare(
+        paths.clone(),
+        None,
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&attempts);
+    let runner_d = Arc::clone(&td.daemon);
+    let started = Instant::now();
+    let result = td.daemon.refresh.request_and_wait(
+        || {
+            let acc = td.daemon.refresh.pop_pending().unwrap();
+            usage::poll_one_with_runner(&td.daemon, acc, true, &policy, None, |_, deadline| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                usage::run_usage_command(&runner_d, cmd, deadline)
+            });
+        },
+        &[1],
+        Duration::from_secs(2),
+    );
+    let elapsed = started.elapsed();
+    let records = result.unwrap();
+    let rec = records[0].clone().into_refresh_result(&paths);
+    assert!(!rec.ok);
+    assert!(rec.error.as_deref().unwrap().contains("timed out"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed <= policy.poll_timeout,
+        "poll_one exceeded poll_timeout ({:?} > {:?})",
+        elapsed,
+        policy.poll_timeout
+    );
+    fs::remove_dir_all(paths.home).unwrap();
+}
+
+#[test]
+fn gap_interleaved_hanging_retry_does_not_delay_next_account_past_gap_deadline() {
+    use std::process::{Command, Stdio};
+
+    static BACKOFF: [Duration; 2] = [Duration::from_millis(80), Duration::from_millis(200)];
+    let policy = usage::RetryPolicy {
+        poll_timeout: Duration::from_secs(3),
+        min_retry_budget: Duration::from_millis(80),
+        finalize_margin: Duration::from_millis(50),
+        inline_delays: &[],
+        backoff_delays: &BACKOFF,
+        round_gap: Duration::from_millis(300),
+    };
+    let paths = temp_paths("gap-bound");
+    mark_logged_in(&paths, 1);
+    mark_logged_in(&paths, 2);
+    let (td, _listener) = TestDaemon::prepare(
+        paths.clone(),
+        None,
+        ReservationBookSnap::default(),
+        Duration::from_secs(3),
+    );
+    let a1_calls = Arc::new(AtomicUsize::new(0));
+    let a1_calls_r = Arc::clone(&a1_calls);
+    let a1_done_at = Arc::new(Mutex::new(None::<Instant>));
+    let a1_done_r = Arc::clone(&a1_done_at);
+    let a2_started_at = Arc::new(Mutex::new(None::<Instant>));
+    let a2_started_r = Arc::clone(&a2_started_at);
+    let poll_d = Arc::clone(&td.daemon);
+    let runner_d = Arc::clone(&td.daemon);
+    let poller = thread::spawn(move || {
+        usage::poll_loop_with_runner(poll_d, policy, move |acc, deadline| match acc {
+            1 => {
+                let n = a1_calls_r.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    *a1_done_r.lock().unwrap() = Some(Instant::now());
+                    anyhow::bail!(
+                        r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
+                    );
+                }
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                usage::run_usage_command(&runner_d, cmd, deadline)
+            }
+            2 => {
+                *a2_started_r.lock().unwrap() = Some(Instant::now());
+                Ok(full_groups(0.5, 0.5, 0.5, 0.5))
+            }
+            _ => unreachable!(),
+        });
+    });
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        usage::load(&paths, 2).is_some_and(|r| r.ok)
+    }));
+    stop_test_poller(&td.daemon, poller);
+
+    let gap_start = a1_done_at.lock().unwrap().unwrap();
+    let a2_start = a2_started_at.lock().unwrap().unwrap();
+    let gap_elapsed = a2_start.saturating_duration_since(gap_start);
+    assert!(a1_calls.load(Ordering::SeqCst) >= 2);
+    assert!(
+        gap_elapsed < Duration::from_millis(550),
+        "account 2 was delayed past GAP deadline by hanging retry: {:?}",
+        gap_elapsed
+    );
     fs::remove_dir_all(paths.home).unwrap();
 }

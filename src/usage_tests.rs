@@ -292,6 +292,12 @@ fn retryable_network_error_classification_covers_positive_and_negative_sets() {
         "HTTP 502 error",
         "HTTP 503 error",
         "HTTP 504 error",
+        "429",
+        "502",
+        "503",
+        "504",
+        "status=429",
+        "status code 503",
         "429 Too Many Requests",
         "Bad Gateway",
         "Service Unavailable",
@@ -312,6 +318,12 @@ fn retryable_network_error_classification_covers_positive_and_negative_sets() {
         "403 Forbidden",
         "login changed during poll; retry refresh",
         "start usage poll: No such file or directory (os error 2)",
+        "agy-accounts: AGY_BIN not found at /opt/agy-503/bin/agy",
+        "AGY_BIN not found at /opt/agy-503/bin/agy",
+        "AGY_BIN is not executable: /opt/agy-502/bin/agy",
+        "agy not found; set AGY_BIN",
+        "os error 503",
+        "failed on /opt/http-503/bin/agy",
         "usage output is not JSON",
         "usage output has no groups",
         "group has no buckets",
@@ -336,29 +348,37 @@ fn inline_retry_recovers_on_network_error_with_tightened_budget() {
     let policy = RetryPolicy {
         poll_timeout: Duration::from_millis(500),
         min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &INLINE,
         backoff_delays: &[],
         round_gap: Duration::from_millis(10),
     };
-    let mut budgets = Vec::new();
+    let poll_deadline = Instant::now() + policy.poll_timeout;
+    let mut remaining_budgets = Vec::new();
+    let mut deadlines = Vec::new();
     let result = run_usage_with_retry(
         1,
         true,
         &policy,
+        poll_deadline,
         || true,
-        |timeout| {
-            budgets.push(timeout);
-            if budgets.len() < 3 {
+        |deadline| {
+            deadlines.push(deadline);
+            remaining_budgets.push(deadline.saturating_duration_since(Instant::now()));
+            if deadlines.len() < 3 {
                 anyhow::bail!(r#"Post "https://example.invalid": EOF"#);
             }
             Ok(parse_usage(SAMPLE).unwrap())
         },
     );
     assert!(result.is_ok());
-    assert_eq!(budgets.len(), 3);
-    assert_eq!(budgets[0], Duration::from_millis(500));
-    assert!(budgets[1] < budgets[0] && budgets[1] >= policy.min_retry_budget);
-    assert!(budgets[2] < budgets[1] && budgets[2] >= policy.min_retry_budget);
+    assert_eq!(deadlines.len(), 3);
+    assert_eq!(deadlines[0], deadlines[1]);
+    assert_eq!(deadlines[1], deadlines[2]);
+    assert!(deadlines[0] <= poll_deadline - policy.finalize_margin);
+    assert!(remaining_budgets[1] < remaining_budgets[0]);
+    assert!(remaining_budgets[2] < remaining_budgets[1]);
+    assert!(remaining_budgets[2] >= policy.min_retry_budget);
 }
 
 #[test]
@@ -367,16 +387,18 @@ fn inline_retry_skips_when_budget_exhausted_or_non_retryable() {
     let policy = RetryPolicy {
         poll_timeout: Duration::from_millis(120),
         min_retry_budget: Duration::from_millis(80),
+        finalize_margin: Duration::from_millis(10),
         inline_delays: &INLINE,
         backoff_delays: &[],
         round_gap: Duration::from_millis(10),
     };
-    // Attempt 1 consumes 50ms -> remaining ~70ms < 20ms + 80ms -> no inline retry.
+    // Attempt 1 consumes 50ms -> remaining ~60ms < 20ms + 80ms -> no inline retry.
     let mut calls = 0;
     let err = run_usage_with_retry(
         1,
         true,
         &policy,
+        Instant::now() + policy.poll_timeout,
         || true,
         |_| {
             calls += 1;
@@ -394,6 +416,7 @@ fn inline_retry_skips_when_budget_exhausted_or_non_retryable() {
         1,
         true,
         &policy,
+        Instant::now() + policy.poll_timeout,
         || true,
         |_| {
             auth_calls += 1;
@@ -411,6 +434,7 @@ fn inline_retry_stops_when_login_changes_before_or_during_backoff() {
     let policy = RetryPolicy {
         poll_timeout: Duration::from_millis(500),
         min_retry_budget: Duration::from_millis(50),
+        finalize_margin: Duration::from_millis(20),
         inline_delays: &INLINE,
         backoff_delays: &[],
         round_gap: Duration::from_millis(10),
@@ -422,6 +446,7 @@ fn inline_retry_stops_when_login_changes_before_or_during_backoff() {
         1,
         true,
         &policy,
+        Instant::now() + policy.poll_timeout,
         || false,
         |_| {
             calls += 1;
@@ -437,6 +462,7 @@ fn inline_retry_stops_when_login_changes_before_or_during_backoff() {
         1,
         true,
         &policy,
+        Instant::now() + policy.poll_timeout,
         || {
             checks += 1;
             checks == 1
@@ -461,8 +487,24 @@ fn retry_scheduler_backoff_exhaustion_reset_and_ordering() {
     let mut sched = RetryScheduler::new(&BACKOFF);
     let t0 = Instant::now();
 
-    assert_eq!(sched.on_network_failure(2, t0, false), Some(Duration::from_secs(15)));
-    assert_eq!(sched.on_network_failure(1, t0, false), Some(Duration::from_secs(15)));
+    assert_eq!(
+        sched.on_network_failure(2, t0, PollSource::RegularRound),
+        Some(Duration::from_secs(15))
+    );
+    assert_eq!(
+        sched.on_network_failure(1, t0, PollSource::RegularRound),
+        Some(Duration::from_secs(15))
+    );
+    // An urgent refresh or regular round failure while retry #1 is still pending
+    // must preserve the t0+15s dispatch without consuming a backoff slot.
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(8), PollSource::UrgentRefresh),
+        None
+    );
+    assert_eq!(
+        sched.on_network_failure(1, t0 + Duration::from_secs(10), PollSource::RegularRound),
+        None
+    );
     assert_eq!(sched.time_until_next(t0), Some(Duration::from_secs(15)));
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(14)), None);
     // Equal due times break ties by lowest account number.
@@ -470,36 +512,36 @@ fn retry_scheduler_backoff_exhaustion_reset_and_ordering() {
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), Some(2));
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), None);
 
-    // Account 1 walks through 30s, 60s, 120s, then exhausts.
+    // Account 1 executes all 4 background retries (15s, 30s, 60s, 120s) before exhausting.
     assert_eq!(
-        sched.on_network_failure(1, t0 + Duration::from_secs(15), false),
+        sched.on_network_failure(1, t0 + Duration::from_secs(15), PollSource::BackgroundRetry),
         Some(Duration::from_secs(30))
     );
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(45)), Some(1));
     assert_eq!(
-        sched.on_network_failure(1, t0 + Duration::from_secs(45), false),
+        sched.on_network_failure(1, t0 + Duration::from_secs(45), PollSource::BackgroundRetry),
         Some(Duration::from_secs(60))
     );
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(105)), Some(1));
     assert_eq!(
-        sched.on_network_failure(1, t0 + Duration::from_secs(105), false),
+        sched.on_network_failure(1, t0 + Duration::from_secs(105), PollSource::BackgroundRetry),
         Some(Duration::from_secs(120))
     );
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(225)), Some(1));
     assert_eq!(
-        sched.on_network_failure(1, t0 + Duration::from_secs(225), false),
+        sched.on_network_failure(1, t0 + Duration::from_secs(225), PollSource::BackgroundRetry),
         None
     );
     assert!(sched.is_exhausted(1));
     // Regular failure while exhausted stays exhausted.
     assert_eq!(
-        sched.on_network_failure(1, t0 + Duration::from_secs(600), false),
+        sched.on_network_failure(1, t0 + Duration::from_secs(600), PollSource::RegularRound),
         None
     );
     assert!(sched.is_exhausted(1));
     // Urgent refresh failure resets the backoff cycle.
     assert_eq!(
-        sched.on_network_failure(1, t0 + Duration::from_secs(610), true),
+        sched.on_network_failure(1, t0 + Duration::from_secs(610), PollSource::UrgentRefresh),
         Some(Duration::from_secs(15))
     );
     assert!(!sched.is_exhausted(1));
@@ -507,10 +549,16 @@ fn retry_scheduler_backoff_exhaustion_reset_and_ordering() {
     // Success and non-retryable clear entries; retain_accounts drops logged-out accounts.
     sched.on_success(1);
     assert_eq!(sched.time_until_next(t0), None);
-    assert_eq!(sched.on_network_failure(3, t0, false), Some(Duration::from_secs(15)));
+    assert_eq!(
+        sched.on_network_failure(3, t0, PollSource::RegularRound),
+        Some(Duration::from_secs(15))
+    );
     sched.on_non_retryable(3);
     assert_eq!(sched.time_until_next(t0), None);
-    assert_eq!(sched.on_network_failure(4, t0, false), Some(Duration::from_secs(15)));
+    assert_eq!(
+        sched.on_network_failure(4, t0, PollSource::RegularRound),
+        Some(Duration::from_secs(15))
+    );
     sched.retain_accounts(&[1, 2]);
     assert_eq!(sched.time_until_next(t0), None);
 }

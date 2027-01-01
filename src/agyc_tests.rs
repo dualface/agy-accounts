@@ -232,7 +232,7 @@ fn linked_account_cannot_redirect_a_usage_poll_or_its_failure_record() {
         ReservationBook::default().snapshot_for_handover(),
         Duration::from_secs(2),
     );
-    let result = td.daemon.run_usage_poll(1, Duration::from_secs(2));
+    let result = td.daemon.run_usage_poll(1, Instant::now() + Duration::from_secs(2));
     assert!(result.is_err());
     assert!(usage::publish_poll_result(&td.daemon, 1, &Default::default(), result).is_err());
     for name in files {

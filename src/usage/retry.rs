@@ -1,18 +1,22 @@
 //! Network-error classification and backoff scheduling for usage polling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use jiff::Timestamp;
 
+use crate::daemon::Daemon;
 use crate::log;
 
-use super::Group;
+use super::{Group, NO_ACCOUNTS_RECHECK, Next};
 
 pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const GAP: Duration = Duration::from_secs(30);
 const MIN_RETRY_BUDGET: Duration = Duration::from_secs(15);
+const FINALIZE_MARGIN: Duration = Duration::from_secs(1);
 const INLINE_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(4)];
 const BACKOFF_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(15),
@@ -26,6 +30,7 @@ const BACKOFF_RETRY_DELAYS: [Duration; 4] = [
 pub(crate) struct RetryPolicy {
     pub(crate) poll_timeout: Duration,
     pub(crate) min_retry_budget: Duration,
+    pub(crate) finalize_margin: Duration,
     pub(crate) inline_delays: &'static [Duration],
     pub(crate) backoff_delays: &'static [Duration],
     pub(crate) round_gap: Duration,
@@ -35,10 +40,19 @@ impl RetryPolicy {
     pub(crate) const DEFAULT: Self = Self {
         poll_timeout: POLL_TIMEOUT,
         min_retry_budget: MIN_RETRY_BUDGET,
+        finalize_margin: FINALIZE_MARGIN,
         inline_delays: &INLINE_RETRY_DELAYS,
         backoff_delays: &BACKOFF_RETRY_DELAYS,
         round_gap: GAP,
     };
+
+    /// Minimum remaining gap time required before interleaving a due background
+    /// retry during a multi-account round gap.
+    pub(crate) fn gap_retry_min_window(&self) -> Duration {
+        self.min_retry_budget
+            .min(self.round_gap / 3)
+            .saturating_add(self.finalize_margin)
+    }
 }
 
 /// Final classification of one `poll_one` execution for background backoff.
@@ -49,6 +63,15 @@ pub(crate) enum PollOutcome {
     NonRetryableError,
 }
 
+/// Which path initiated a usage poll, used to keep background retry counts
+/// accurate when urgent refreshes or regular rounds overlap pending retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollSource {
+    RegularRound,
+    UrgentRefresh,
+    BackgroundRetry,
+}
+
 const NON_RETRYABLE_PATTERNS: &[&str] = &[
     "please sign in",
     "not eligible",
@@ -57,6 +80,11 @@ const NON_RETRYABLE_PATTERNS: &[&str] = &[
     "forbidden",
     "login changed",
     "start usage poll:",
+    "agy-accounts:",
+    "agy_bin not found",
+    "agy_bin is not executable",
+    "agy not found",
+    "agy is not executable",
     "usage output is not json",
     "usage output has no groups",
     "group has no buckets",
@@ -99,17 +127,43 @@ const RETRYABLE_PATTERNS: &[&str] = &[
 ];
 
 const RETRYABLE_HTTP_STATUS_CODES: &[&str] = &["429", "502", "503", "504"];
+const HTTP_STATUS_PREFIXES: &[&str] = &[
+    "http",
+    "http/1.0",
+    "http/1.1",
+    "http/2",
+    "http/3",
+    "status",
+    "code",
+    "response",
+    "returned",
+];
 
-fn contains_token_number(lower: &str, code: &str) -> bool {
+fn contains_http_status_code(lower: &str, code: &str) -> bool {
+    if lower == code {
+        return true;
+    }
     let bytes = lower.as_bytes();
     let mut start = 0;
     while let Some(pos) = lower[start..].find(code) {
         let abs = start + pos;
         let end = abs + code.len();
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_digit();
+        let left_char = (abs > 0).then(|| bytes[abs - 1]);
+        let left_ok = left_char.is_none_or(|b| !b.is_ascii_digit() && b != b'/' && b != b'-');
         let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
         if left_ok && right_ok {
-            return true;
+            let prefix = lower[..abs].trim_end_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ':' | '=' | '(' | '[')
+            });
+            let prev_word = prefix
+                .rsplit(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, ':' | '=' | '(' | '[' | ',' | ';')
+                })
+                .next()
+                .unwrap_or("");
+            if HTTP_STATUS_PREFIXES.contains(&prev_word) {
+                return true;
+            }
         }
         start = abs + 1;
     }
@@ -137,7 +191,7 @@ pub(crate) fn is_retryable_network_error(msg: &str) -> bool {
     }
     RETRYABLE_HTTP_STATUS_CODES
         .iter()
-        .any(|code| contains_token_number(&lower, code))
+        .any(|code| contains_http_status_code(&lower, code))
 }
 
 pub(crate) fn format_delay(d: Duration) -> String {
@@ -150,8 +204,12 @@ pub(crate) fn format_delay(d: Duration) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetryEntry {
-    attempts: usize,
+    /// Number of dispatched background retries that have already failed.
+    failed_retries: usize,
+    /// When the next background retry is due, or `None` while a background
+    /// retry is running or after all backoff slots are exhausted.
     next_due: Option<Instant>,
+    /// True once all `delays.len()` background retries have failed.
     exhausted: bool,
 }
 
@@ -177,38 +235,69 @@ impl RetryScheduler {
         self.entries.remove(&account);
     }
 
-    /// Record a retryable network failure for `account` and schedule its next
-    /// background retry when backoff slots remain. Returns the scheduled delay,
-    /// or `None` when retries are exhausted and the account falls back to the
-    /// regular polling cadence.
+    /// Record a retryable network failure for `account`.
+    ///
+    /// - A `RegularRound` or `UrgentRefresh` failure preserves an already
+    ///   pending background retry so unexecuted retries are neither postponed
+    ///   nor counted toward exhaustion.
+    /// - Only a `BackgroundRetry` failure increments `failed_retries` and
+    ///   advances to the next backoff slot (or marks the account exhausted once
+    ///   all `delays.len()` background retries have failed).
+    /// - An `UrgentRefresh` failure while exhausted resets the backoff cycle.
     pub(crate) fn on_network_failure(
         &mut self,
         account: u32,
         now: Instant,
-        reset_if_exhausted: bool,
+        source: PollSource,
     ) -> Option<Duration> {
+        if self.delays.is_empty() {
+            self.entries.insert(
+                account,
+                RetryEntry {
+                    failed_retries: 0,
+                    next_due: None,
+                    exhausted: true,
+                },
+            );
+            return None;
+        }
         let entry = self.entries.entry(account).or_insert(RetryEntry {
-            attempts: 0,
+            failed_retries: 0,
             next_due: None,
             exhausted: false,
         });
-        if entry.exhausted {
-            if reset_if_exhausted {
-                entry.attempts = 0;
-                entry.exhausted = false;
-            } else {
-                entry.next_due = None;
-                return None;
+        match source {
+            PollSource::RegularRound => {
+                if entry.exhausted || entry.next_due.is_some() {
+                    return None;
+                }
+                let delay = *self.delays.get(entry.failed_retries)?;
+                entry.next_due = Some(now + delay);
+                Some(delay)
             }
-        }
-        if let Some(&delay) = self.delays.get(entry.attempts) {
-            entry.attempts += 1;
-            entry.next_due = Some(now + delay);
-            Some(delay)
-        } else {
-            entry.exhausted = true;
-            entry.next_due = None;
-            None
+            PollSource::UrgentRefresh => {
+                if entry.next_due.is_some() {
+                    return None;
+                }
+                if entry.exhausted {
+                    entry.failed_retries = 0;
+                    entry.exhausted = false;
+                }
+                let delay = *self.delays.get(entry.failed_retries)?;
+                entry.next_due = Some(now + delay);
+                Some(delay)
+            }
+            PollSource::BackgroundRetry => {
+                entry.failed_retries += 1;
+                if let Some(&delay) = self.delays.get(entry.failed_retries) {
+                    entry.next_due = Some(now + delay);
+                    Some(delay)
+                } else {
+                    entry.exhausted = true;
+                    entry.next_due = None;
+                    None
+                }
+            }
         }
     }
 
@@ -229,7 +318,9 @@ impl RetryScheduler {
         let (&account, _) = self
             .entries
             .iter()
-            .filter_map(|(acc, entry)| entry.next_due.filter(|&due| due <= now).map(|due| (acc, due)))
+            .filter_map(|(acc, entry)| {
+                entry.next_due.filter(|&due| due <= now).map(|due| (acc, due))
+            })
             .min_by_key(|&(&acc, due)| (due, acc))?;
         if let Some(entry) = self.entries.get_mut(&account) {
             entry.next_due = None;
@@ -237,32 +328,37 @@ impl RetryScheduler {
         Some(account)
     }
 
+    /// Earliest pending retry timestamp, if any.
+    pub(crate) fn next_due(&self) -> Option<Instant> {
+        self.entries.values().filter_map(|entry| entry.next_due).min()
+    }
+
     /// Remaining time until the earliest pending retry, if any.
     pub(crate) fn time_until_next(&self, now: Instant) -> Option<Duration> {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.next_due)
-            .min()
-            .map(|due| due.saturating_duration_since(now))
+        self.next_due().map(|due| due.saturating_duration_since(now))
     }
 }
 
 /// Execute one usage poll with bounded fast inline backoff retries on transient
-/// network errors. Never exceeds `policy.poll_timeout` and stops immediately if
-/// `login_unchanged` turns false.
+/// network errors. Every attempt shares `attempt_deadline` (already leaving
+/// `policy.finalize_margin` before `poll_deadline`), and retries stop
+/// immediately if `login_unchanged` turns false.
 pub(crate) fn run_usage_with_retry<L, F>(
     account: u32,
     allow_inline_retry: bool,
     policy: &RetryPolicy,
+    poll_deadline: Instant,
     mut login_unchanged: L,
     mut poll_fn: F,
 ) -> Result<Vec<Group>>
 where
     L: FnMut() -> bool,
-    F: FnMut(Duration) -> Result<Vec<Group>>,
+    F: FnMut(Instant) -> Result<Vec<Group>>,
 {
-    let deadline = Instant::now() + policy.poll_timeout;
-    let mut result = poll_fn(policy.poll_timeout);
+    let attempt_deadline = poll_deadline
+        .checked_sub(policy.finalize_margin)
+        .unwrap_or(poll_deadline);
+    let mut result = poll_fn(attempt_deadline);
     if !allow_inline_retry || result.is_ok() {
         return result;
     }
@@ -275,7 +371,7 @@ where
         if !is_retryable_network_error(&msg) || !login_unchanged() {
             break;
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = attempt_deadline.checked_duration_since(Instant::now()) else {
             break;
         };
         if remaining < delay.saturating_add(policy.min_retry_budget) {
@@ -290,13 +386,13 @@ where
         if !login_unchanged() {
             break;
         }
-        let Some(attempt_budget) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(attempt_budget) = attempt_deadline.checked_duration_since(Instant::now()) else {
             break;
         };
         if attempt_budget < policy.min_retry_budget {
             break;
         }
-        result = poll_fn(attempt_budget);
+        result = poll_fn(attempt_deadline);
     }
     result
 }
@@ -305,20 +401,185 @@ pub(crate) fn apply_poll_outcome(
     retries: &mut RetryScheduler,
     account: u32,
     outcome: PollOutcome,
-    reset_if_exhausted: bool,
+    source: PollSource,
 ) {
     match outcome {
         PollOutcome::Succeeded => retries.on_success(account),
         PollOutcome::NonRetryableError => retries.on_non_retryable(account),
         PollOutcome::RetryableNetworkError => {
-            if let Some(delay) =
-                retries.on_network_failure(account, Instant::now(), reset_if_exhausted)
-            {
+            if let Some(delay) = retries.on_network_failure(account, Instant::now(), source) {
                 log!(
                     "account {account}: scheduling usage retry in {}",
                     format_delay(delay)
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_poller_stopped(d: &Daemon) -> bool {
+    d.test_handover_stopped
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn test_poller_stopped(_d: &Daemon) -> bool {
+    false
+}
+
+pub(crate) fn poll_loop_with_runner<F>(d: Arc<Daemon>, policy: RetryPolicy, mut runner: F)
+where
+    F: FnMut(u32, Instant) -> Result<Vec<Group>>,
+{
+    let mut retries = RetryScheduler::new(policy.backoff_delays);
+    let min_gap_window = policy.gap_retry_min_window();
+    loop {
+        if test_poller_stopped(&d) {
+            return;
+        }
+        if let Some(urgent) = d.refresh.pop_pending() {
+            let outcome = super::poll_one_with_runner(&d, urgent, true, &policy, None, &mut runner);
+            apply_poll_outcome(&mut retries, urgent, outcome, PollSource::UrgentRefresh);
+            continue;
+        }
+        d.clear_poll_wake();
+        if test_poller_stopped(&d) {
+            return;
+        }
+        if d.refresh.has_pending() {
+            continue;
+        }
+        let accounts = super::accounts(&d.paths);
+        retries.retain_accounts(&accounts);
+        if accounts.is_empty() {
+            d.wait_poll_wake(NO_ACCOUNTS_RECHECK);
+            continue;
+        }
+        if let Some(retry_account) = retries.pop_due(Instant::now()) {
+            d.refresh.begin_background(retry_account);
+            let outcome =
+                super::poll_one_with_runner(&d, retry_account, false, &policy, None, &mut runner);
+            apply_poll_outcome(
+                &mut retries,
+                retry_account,
+                outcome,
+                PollSource::BackgroundRetry,
+            );
+            continue;
+        }
+        let now = Timestamp::now().as_second();
+        let last = super::last_round_start(&d.paths, &accounts);
+        #[cfg(target_os = "linux")]
+        let active = || d.shared.total_instances() > 0 || super::agy_running(&d.paths);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let active = || d.shared.total_instances() > 0;
+        if let Next::Wait(secs) = super::next_round(now, last, active) {
+            let round_wait = Duration::from_secs(secs as u64);
+            let wait = retries
+                .time_until_next(Instant::now())
+                .map_or(round_wait, |retry_wait| round_wait.min(retry_wait));
+            d.wait_poll_wake(wait);
+            continue;
+        }
+        let mut polled_this_round = HashSet::new();
+        for (i, &account) in accounts.iter().enumerate() {
+            if test_poller_stopped(&d) {
+                return;
+            }
+            while let Some(urgent) = d.refresh.pop_pending() {
+                let outcome =
+                    super::poll_one_with_runner(&d, urgent, true, &policy, None, &mut runner);
+                apply_poll_outcome(&mut retries, urgent, outcome, PollSource::UrgentRefresh);
+                polled_this_round.insert(urgent);
+            }
+            if polled_this_round.contains(&account) {
+                continue;
+            }
+            if i > 0 {
+                let gap_deadline = Instant::now() + policy.round_gap;
+                loop {
+                    if test_poller_stopped(&d) {
+                        return;
+                    }
+                    while let Some(urgent) = d.refresh.pop_pending() {
+                        let outcome = super::poll_one_with_runner(
+                            &d,
+                            urgent,
+                            true,
+                            &policy,
+                            None,
+                            &mut runner,
+                        );
+                        apply_poll_outcome(
+                            &mut retries,
+                            urgent,
+                            outcome,
+                            PollSource::UrgentRefresh,
+                        );
+                        polled_this_round.insert(urgent);
+                    }
+                    if polled_this_round.contains(&account) {
+                        break;
+                    }
+                    let now = Instant::now();
+                    let remaining_gap = gap_deadline.saturating_duration_since(now);
+                    if remaining_gap.is_zero() {
+                        break;
+                    }
+                    if remaining_gap >= min_gap_window
+                        && let Some(retry_account) = retries.pop_due(now)
+                    {
+                        if !super::accounts(&d.paths).contains(&retry_account) {
+                            retries.on_non_retryable(retry_account);
+                            continue;
+                        }
+                        d.refresh.begin_background(retry_account);
+                        let outcome = super::poll_one_with_runner(
+                            &d,
+                            retry_account,
+                            false,
+                            &policy,
+                            Some(gap_deadline),
+                            &mut runner,
+                        );
+                        apply_poll_outcome(
+                            &mut retries,
+                            retry_account,
+                            outcome,
+                            PollSource::BackgroundRetry,
+                        );
+                        polled_this_round.insert(retry_account);
+                        continue;
+                    }
+                    d.clear_poll_wake();
+                    if test_poller_stopped(&d) {
+                        return;
+                    }
+                    if d.refresh.has_pending() {
+                        continue;
+                    }
+                    let remaining_gap = gap_deadline.saturating_duration_since(Instant::now());
+                    if remaining_gap.is_zero() {
+                        break;
+                    }
+                    let wait = retries
+                        .next_due()
+                        .filter(|&due| due + min_gap_window <= gap_deadline)
+                        .map(|due| due.saturating_duration_since(Instant::now()))
+                        .map_or(remaining_gap, |retry_wait| remaining_gap.min(retry_wait));
+                    d.wait_poll_wake(wait);
+                }
+                if polled_this_round.contains(&account) {
+                    continue;
+                }
+            }
+            d.refresh.begin_background(account);
+            let allow_inline = !retries.is_exhausted(account);
+            let outcome =
+                super::poll_one_with_runner(&d, account, allow_inline, &policy, None, &mut runner);
+            apply_poll_outcome(&mut retries, account, outcome, PollSource::RegularRound);
+            polled_this_round.insert(account);
         }
     }
 }

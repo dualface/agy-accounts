@@ -22,13 +22,12 @@ mod retry;
 pub use refresh::RefreshCoordinator;
 pub(crate) use refresh::RefreshProgress;
 #[cfg(test)]
-pub(crate) use retry::RetryPolicy;
-use retry::{
-    PollOutcome, RetryScheduler, apply_poll_outcome, is_retryable_network_error,
-    run_usage_with_retry,
-};
+pub(crate) use retry::{RetryPolicy, poll_loop_with_runner};
+#[cfg(test)]
+use retry::{PollSource, RetryScheduler};
+use retry::{PollOutcome, is_retryable_network_error, run_usage_with_retry};
 #[cfg(not(test))]
-use retry::RetryPolicy;
+use retry::{RetryPolicy, poll_loop_with_runner};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -236,14 +235,26 @@ fn poll_command(account: u32, poll_log: &Path, home: &Path) -> Result<Command> {
     Ok(child)
 }
 
-pub(crate) fn run_usage(d: &Daemon, account: u32, timeout: Duration) -> Result<Vec<Group>> {
+pub(crate) fn run_usage(d: &Daemon, account: u32, deadline: Instant) -> Result<Vec<Group>> {
     let paths = &d.paths;
     let dir = paths.account(account).dir;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     check_poll_paths(paths, account)?;
     let poll_log = dir.join(POLL_LOG);
     let _ = fs::remove_file(&poll_log);
-    let mut child = poll_command(account, &poll_log, &paths.home)?;
+    let child = poll_command(account, &poll_log, &paths.home)?;
+    run_usage_command(d, child, deadline)
+}
+
+pub(crate) fn run_usage_command(
+    d: &Daemon,
+    mut child: Command,
+    deadline: Instant,
+) -> Result<Vec<Group>> {
+    let started = Instant::now();
+    if started >= deadline {
+        bail!("usage poll timed out after 0s");
+    }
     let mut child = {
         #[cfg(target_os = "linux")]
         let _spawn = d.spawn_lock.read().unwrap();
@@ -265,17 +276,21 @@ pub(crate) fn run_usage(d: &Daemon, account: u32, timeout: Duration) -> Result<V
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break st;
         }
-        if Instant::now() > deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("usage poll timed out after {}s", timeout.as_secs());
+            let waited = Instant::now()
+                .saturating_duration_since(started)
+                .as_secs()
+                .max(1);
+            bail!("usage poll timed out after {waited}s");
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(50).min(remaining));
     };
     let out = out_reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
@@ -538,7 +553,9 @@ pub(crate) fn poll_pending_batch(d: &Daemon) {
 pub(crate) fn poll_pending_batch_with_policy(d: &Daemon, policy: &RetryPolicy) {
     d.wait_poll_wake(Duration::from_secs(5));
     while let Some(account) = d.refresh.pop_pending() {
-        poll_one(d, account, true, policy);
+        poll_one_with_runner(d, account, true, policy, None, |acc, deadline| {
+            d.run_usage_poll(acc, deadline)
+        });
     }
 }
 
@@ -546,12 +563,19 @@ fn login_unchanged(store: &Path, initial_login: &LoginVersion) -> bool {
     login_version(store).is_ok_and(|current| &current == initial_login)
 }
 
-fn poll_one(
+pub(crate) fn poll_one_with_runner<F>(
     d: &Daemon,
     account: u32,
     allow_inline_retry: bool,
     policy: &RetryPolicy,
-) -> PollOutcome {
+    ceiling: Option<Instant>,
+    mut runner: F,
+) -> PollOutcome
+where
+    F: FnMut(u32, Instant) -> Result<Vec<Group>>,
+{
+    let poll_deadline = Instant::now() + policy.poll_timeout;
+    let poll_deadline = ceiling.map_or(poll_deadline, |cap| poll_deadline.min(cap));
     // Darwin cannot reattach a child poll after exec. Finish publishing
     // the result (including reservation coverage) before handing over.
     #[cfg(target_os = "macos")]
@@ -564,8 +588,9 @@ fn poll_one(
             account,
             allow_inline_retry,
             policy,
+            poll_deadline,
             || login_unchanged(&store, &login),
-            |timeout| d.run_usage_poll(account, timeout),
+            |deadline| runner(account, deadline),
         );
         match &result {
             Ok(_) => outcome = PollOutcome::Succeeded,
@@ -684,130 +709,11 @@ pub fn poll_loop(d: Arc<Daemon>) {
     poll_loop_with_policy(d, RetryPolicy::DEFAULT);
 }
 
-#[cfg(test)]
-fn test_poller_stopped(d: &Daemon) -> bool {
-    d.test_handover_stopped
-        .load(std::sync::atomic::Ordering::SeqCst)
-}
-
-#[cfg(not(test))]
-fn test_poller_stopped(_d: &Daemon) -> bool {
-    false
-}
-
 pub(crate) fn poll_loop_with_policy(d: Arc<Daemon>, policy: RetryPolicy) {
-    let mut retries = RetryScheduler::new(policy.backoff_delays);
-    loop {
-        if test_poller_stopped(&d) {
-            return;
-        }
-        if let Some(urgent) = d.refresh.pop_pending() {
-            let outcome = poll_one(&d, urgent, true, &policy);
-            apply_poll_outcome(&mut retries, urgent, outcome, true);
-            continue;
-        }
-        d.clear_poll_wake();
-        if test_poller_stopped(&d) {
-            return;
-        }
-        if d.refresh.has_pending() {
-            continue;
-        }
-        let accounts = accounts(&d.paths);
-        retries.retain_accounts(&accounts);
-        if accounts.is_empty() {
-            d.wait_poll_wake(NO_ACCOUNTS_RECHECK);
-            continue;
-        }
-        if let Some(retry_account) = retries.pop_due(Instant::now()) {
-            d.refresh.begin_background(retry_account);
-            let outcome = poll_one(&d, retry_account, false, &policy);
-            apply_poll_outcome(&mut retries, retry_account, outcome, false);
-            continue;
-        }
-        let now = Timestamp::now().as_second();
-        let last = last_round_start(&d.paths, &accounts);
-        #[cfg(target_os = "linux")]
-        let active = || d.shared.total_instances() > 0 || agy_running(&d.paths);
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let active = || d.shared.total_instances() > 0;
-        if let Next::Wait(secs) = next_round(now, last, active) {
-            let round_wait = Duration::from_secs(secs as u64);
-            let wait = retries
-                .time_until_next(Instant::now())
-                .map_or(round_wait, |retry_wait| round_wait.min(retry_wait));
-            d.wait_poll_wake(wait);
-            continue;
-        }
-        let mut polled_this_round = HashSet::new();
-        for (i, &account) in accounts.iter().enumerate() {
-            if test_poller_stopped(&d) {
-                return;
-            }
-            while let Some(urgent) = d.refresh.pop_pending() {
-                let outcome = poll_one(&d, urgent, true, &policy);
-                apply_poll_outcome(&mut retries, urgent, outcome, true);
-                polled_this_round.insert(urgent);
-            }
-            if polled_this_round.contains(&account) {
-                continue;
-            }
-            if i > 0 {
-                let gap_deadline = Instant::now() + policy.round_gap;
-                loop {
-                    if test_poller_stopped(&d) {
-                        return;
-                    }
-                    while let Some(urgent) = d.refresh.pop_pending() {
-                        let outcome = poll_one(&d, urgent, true, &policy);
-                        apply_poll_outcome(&mut retries, urgent, outcome, true);
-                        polled_this_round.insert(urgent);
-                    }
-                    if polled_this_round.contains(&account) {
-                        break;
-                    }
-                    let now = Instant::now();
-                    if now >= gap_deadline {
-                        break;
-                    }
-                    if let Some(retry_account) = retries.pop_due(now) {
-                        if !self::accounts(&d.paths).contains(&retry_account) {
-                            retries.on_non_retryable(retry_account);
-                            continue;
-                        }
-                        d.refresh.begin_background(retry_account);
-                        let outcome = poll_one(&d, retry_account, false, &policy);
-                        apply_poll_outcome(&mut retries, retry_account, outcome, false);
-                        polled_this_round.insert(retry_account);
-                        continue;
-                    }
-                    d.clear_poll_wake();
-                    if test_poller_stopped(&d) {
-                        return;
-                    }
-                    if d.refresh.has_pending() {
-                        continue;
-                    }
-                    let remaining_gap = gap_deadline.saturating_duration_since(Instant::now());
-                    if remaining_gap.is_zero() {
-                        break;
-                    }
-                    let wait = retries
-                        .time_until_next(Instant::now())
-                        .map_or(remaining_gap, |retry_wait| remaining_gap.min(retry_wait));
-                    d.wait_poll_wake(wait);
-                }
-                if polled_this_round.contains(&account) {
-                    continue;
-                }
-            }
-            d.refresh.begin_background(account);
-            let allow_inline = !retries.is_exhausted(account);
-            let outcome = poll_one(&d, account, allow_inline, &policy);
-            apply_poll_outcome(&mut retries, account, outcome, false);
-            polled_this_round.insert(account);
-        }
-    }
+    let runner_d = Arc::clone(&d);
+    poll_loop_with_runner(d, policy, move |acc, deadline| {
+        runner_d.run_usage_poll(acc, deadline)
+    });
 }
 
 fn local(ts: &str) -> Option<jiff::ZonedDateTime> {
