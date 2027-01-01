@@ -148,7 +148,8 @@ mod imp {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+        PIPE_ACCESS_DUPLEX, READ_CONTROL, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -324,9 +325,16 @@ mod imp {
             Ok(())
         }
 
-        /// Named Pipe DACL enforces same-user access at connect time.
+        /// Verify the opened pipe instance is owned by the current `TokenUser` SID.
         pub fn same_user(&self) -> bool {
-            true
+            let Ok(owner) = (unsafe { crate::win_sec::kernel_object_owner_sid(self.handle.0) })
+            else {
+                return false;
+            };
+            let Ok(me) = crate::win_sec::current_user_sid_bytes() else {
+                return false;
+            };
+            crate::win_sec::equal_sid(&owner, &me)
         }
     }
 
@@ -457,7 +465,7 @@ mod imp {
             let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
@@ -466,10 +474,14 @@ mod imp {
                 )
             };
             if h != INVALID_HANDLE_VALUE {
-                return Some(Stream {
+                let stream = Stream {
                     handle: Arc::new(OwnedHandle(h)),
                     read_timeout: Mutex::new(None),
-                });
+                };
+                if !stream.same_user() {
+                    return None;
+                }
+                return Some(stream);
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_PIPE_BUSY && Instant::now() < deadline {
@@ -567,6 +579,128 @@ mod tests {
         assert_eq!(reply, "late\n");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn named_pipe_overlapped_concurrent_read_and_write_on_clones() {
+        use std::sync::mpsc;
+
+        let paths = test_paths("overlapped");
+        let listener = Arc::new(bind(&paths).unwrap());
+
+        let srv_listener = Arc::clone(&listener);
+        let server = thread::spawn(move || {
+            let mut s = srv_listener.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "ping\n");
+            s.write_all(b"pong\n").unwrap();
+        });
+
+        let client = connect(&paths).expect("connect to named pipe");
+        assert!(client.same_user());
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = BufReader::new(client);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let (read_started_tx, read_started_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let reader_thread = thread::spawn(move || {
+            read_started_tx.send(()).unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            reply_tx.send(line).unwrap();
+        });
+
+        read_started_rx.recv().unwrap();
+        // Give the reader thread time to enter pending overlapped ReadFile.
+        thread::sleep(Duration::from_millis(80));
+        // A synchronous pipe handle would deadlock here while ReadFile is pending.
+        writer.write_all(b"ping\n").unwrap();
+
+        let reply = reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("concurrent read on cloned stream should complete");
+        assert_eq!(reply, "pong\n");
+
+        reader_thread.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_rejects_pipe_not_owned_by_current_user() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Security::{
+            InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+            WinBuiltinAdministratorsSid,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+
+        let paths = test_paths("foreign-owner");
+        let pipe_name = paths.pipe_name().unwrap();
+        let wide = crate::win_sec::to_wide_null(std::ffi::OsStr::new(&pipe_name));
+
+        // Build a pipe whose owner is BUILTIN\Administrators (distinct from TokenUser).
+        let admins_sid = crate::win_sec::well_known_sid_bytes(WinBuiltinAdministratorsSid).unwrap();
+        let mut aligned_admins = vec![0u32; admins_sid.len().div_ceil(4)];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                admins_sid.as_ptr(),
+                aligned_admins.as_mut_ptr().cast::<u8>(),
+                admins_sid.len(),
+            );
+        }
+        let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        assert_ne!(
+            unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) },
+            0
+        );
+        assert_ne!(
+            unsafe { SetSecurityDescriptorOwner(sd_ptr, aligned_admins.as_mut_ptr() as PSID, 0) },
+            0
+        );
+        // NULL DACL grants everyone access so CreateFileW succeeds and owner check is exercised.
+        assert_ne!(
+            unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, ptr::null(), 0) },
+            0
+        );
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                &sa,
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+        // Client must reject the pipe because its owner SID != current TokenUser SID.
+        let rejected = connect(&paths).is_none();
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert!(rejected, "connect must reject a pipe owned by another SID");
     }
 
     #[test]

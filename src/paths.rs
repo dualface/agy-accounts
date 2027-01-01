@@ -65,6 +65,10 @@ impl Paths {
         let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
         #[cfg(windows)]
         let home = PathBuf::from(env::var_os("USERPROFILE").context("USERPROFILE is not set")?);
+        Self::from_home(home)
+    }
+
+    pub fn from_home(home: PathBuf) -> Result<Self> {
         if !home.is_absolute() {
             #[cfg(unix)]
             bail!("HOME must be an absolute path");
@@ -177,18 +181,13 @@ mod tests {
     #[test]
     fn windows_account_layout_uses_gemini_dir() {
         let base = std::env::temp_dir().join("agy-paths-layout");
-        let paths = Paths {
-            real_gemini: base.join(".gemini"),
-            real: base.join(".gemini").join("antigravity-cli"),
-            root: base.join(".agy-accounts"),
-            runtime: base.join(".agy-accounts").join("run"),
-            home: base.clone(),
-        };
+        let paths = Paths::from_home(base.clone()).unwrap();
         let ap = paths.account(2);
         assert_eq!(ap.gemini, base.join(".agy-accounts").join("2").join("gemini"));
         assert_eq!(ap.mnt, ap.gemini);
         assert_eq!(ap.store, ap.gemini.join("antigravity-cli"));
         assert_eq!(paths.runtime, base.join(".agy-accounts").join("run"));
+        assert!(Paths::from_home(PathBuf::from("relative\\user")).is_err());
     }
 
     #[cfg(windows)]
