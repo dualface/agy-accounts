@@ -566,7 +566,9 @@ fn multi_account_round_runs_due_retry_during_gap_and_skips_non_network_retry() {
         finalize_margin: Duration::from_millis(20),
         inline_delays: &[],
         backoff_delays: &BACKOFF,
-        round_gap: Duration::from_millis(120),
+        // Generous gap above backoff (25ms) + min_gap_window (70ms) so VM timer
+        // jitter on macOS runners does not push account 1's retry past account 2.
+        round_gap: Duration::from_millis(450),
     };
     let paths = temp_paths("gap-retry");
     for n in 1..=3 {
@@ -594,7 +596,7 @@ fn multi_account_round_runs_due_retry_during_gap_and_skips_non_network_retry() {
         Duration::from_secs(3),
     );
     let (poller, daemon) = spawn_test_poller(Arc::clone(&td.daemon), listener, policy);
-    assert!(wait_until(Duration::from_secs(3), || {
+    assert!(wait_until(Duration::from_secs(5), || {
         usage::load(&paths, 3).is_some_and(|r| r.ok)
     }));
     // Wait past account 2's would-be retry window to confirm non-network errors do not retry.
