@@ -1,16 +1,18 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::process::Command;
 
+use agy_accounts::{ipc, paths::Paths};
 use serde_json::{Value, json};
 
 #[test]
 fn service_reuses_running_daemon_and_respects_busy_refusal() {
     let home = std::env::temp_dir().join(format!("sv-{}", std::process::id()));
-    let runtime = home.join(".agy-accounts/run");
-    fs::create_dir_all(&runtime).unwrap();
-    let listener = UnixListener::bind(runtime.join("daemon.sock")).unwrap();
+    let _ = fs::remove_dir_all(&home);
+    let mut paths = Paths::from_home(home.clone()).unwrap();
+    paths.runtime = paths.root.join("run");
+    fs::create_dir_all(&paths.runtime).unwrap();
+    let listener = ipc::bind(&paths).unwrap();
     let server = std::thread::spawn(move || {
         for (op, reply) in [
             (
@@ -19,9 +21,10 @@ fn service_reuses_running_daemon_and_respects_busy_refusal() {
             ),
             ("stop", json!({"type":"error","message":"busy"})),
         ] {
-            let mut stream = listener.accept().unwrap().0;
+            let mut stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            reader.read_line(&mut line).unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req["op"], op);
             if op == "stop" {
@@ -33,6 +36,7 @@ fn service_reuses_running_daemon_and_respects_busy_refusal() {
     let call = |cmd| {
         Command::new(env!("CARGO_BIN_EXE_agy-accounts"))
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .env_remove("AGY_ACCOUNT")
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("AGY_ACCOUNTS_NO_AUTOSTART")

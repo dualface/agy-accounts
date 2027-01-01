@@ -589,21 +589,25 @@ mod tests {
         ACL, DACL_SECURITY_INFORMATION, GetLengthSid, PSECURITY_DESCRIPTOR, PSID,
     };
 
-    fn test_paths(tag: &str) -> Paths {
-        let base = std::env::temp_dir().join(format!("agy-ipc-{tag}-{}", std::process::id()));
-        Paths {
-            real_gemini: base.join(".gemini"),
-            real: base.join(".gemini").join("antigravity-cli"),
-            root: base.join(".agy-accounts"),
-            runtime: base.join(".agy-accounts").join("run"),
-            home: base,
+    struct TempPaths(Paths);
+
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.home);
         }
+    }
+
+    fn test_paths(tag: &str) -> TempPaths {
+        let base = std::env::temp_dir().join(format!("agy-ipc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        TempPaths(Paths::from_home(base).unwrap())
     }
 
     #[test]
     fn named_pipe_duplex_try_clone_and_timeout() {
-        let paths = test_paths("duplex");
-        let listener = Arc::new(bind(&paths).unwrap());
+        let tp = test_paths("duplex");
+        let paths = &tp.0;
+        let listener = Arc::new(bind(paths).unwrap());
 
         // Binding the exact same pipe name again must fail (FILE_FLAG_FIRST_PIPE_INSTANCE).
         assert!(imp::bind_exact_for_test(listener.pipe_name().to_string()).is_err());
@@ -621,7 +625,7 @@ mod tests {
             s.write_all(b"late\n").unwrap();
         });
 
-        let client = connect(&paths).expect("connect to named pipe");
+        let client = connect(paths).expect("connect to named pipe");
         let mut writer = client.try_clone().unwrap();
         let mut reader = BufReader::new(client);
 
@@ -652,8 +656,9 @@ mod tests {
     fn named_pipe_overlapped_concurrent_read_and_write_on_clones() {
         use std::sync::mpsc;
 
-        let paths = test_paths("overlapped");
-        let listener = Arc::new(bind(&paths).unwrap());
+        let tp = test_paths("overlapped");
+        let paths = &tp.0;
+        let listener = Arc::new(bind(paths).unwrap());
 
         let srv_listener = Arc::clone(&listener);
         let server = thread::spawn(move || {
@@ -665,7 +670,7 @@ mod tests {
             s.write_all(b"pong\n").unwrap();
         });
 
-        let client = connect(&paths).expect("connect to named pipe");
+        let client = connect(paths).expect("connect to named pipe");
         assert!(client.same_user());
         let mut writer = client.try_clone().unwrap();
         let mut reader = BufReader::new(client);
@@ -715,7 +720,8 @@ mod tests {
         };
         use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 
-        let paths = test_paths("foreign-owner");
+        let tp = test_paths("foreign-owner");
+        let paths = &tp.0;
         let pipe_name = paths.pipe_name().unwrap();
         let wide = crate::win_sec::to_wide_null(std::ffi::OsStr::new(&pipe_name));
 
@@ -766,29 +772,29 @@ mod tests {
         // Publish the foreign pipe name in daemon.pipe and verify connect rejects it.
         std::fs::create_dir_all(&paths.runtime).unwrap();
         std::fs::write(paths.pipe_file(), pipe_name.as_bytes()).unwrap();
-        let rejected = connect(&paths).is_none();
+        let rejected = connect(paths).is_none();
 
-        // Meanwhile, our own bind(&paths) chooses a fresh unique pipe name and
+        // Meanwhile, our own bind(paths) chooses a fresh unique pipe name and
         // succeeds even while the predictable base name is squatted.
-        let our_listener = bind(&paths).expect("bind must bypass squatted base pipe name");
+        let our_listener = bind(paths).expect("bind must bypass squatted base pipe name");
         assert_ne!(our_listener.pipe_name(), pipe_name);
         let srv = thread::spawn(move || {
             let _ = our_listener.accept();
         });
-        assert!(connect(&paths).is_some());
+        assert!(connect(paths).is_some());
         srv.join().unwrap();
 
         unsafe {
             CloseHandle(handle);
         }
-        let _ = std::fs::remove_dir_all(&paths.home);
         assert!(rejected, "connect must reject a pipe owned by another SID");
     }
 
     #[test]
     fn named_pipe_dacl_grants_only_current_user_sid() {
-        let paths = test_paths("dacl");
-        let listener = bind(&paths).unwrap();
+        let tp = test_paths("dacl");
+        let paths = &tp.0;
+        let listener = bind(paths).unwrap();
         let handle = listener.current_raw_handle();
 
         let mut dacl: *mut ACL = ptr::null_mut();

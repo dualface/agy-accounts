@@ -10,10 +10,20 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(&home).unwrap();
 
+    let run_bin = |args: &[&str]| {
+        Command::new(bin)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
     // 1) link creates agy-1, agy-2, and agyc pointing to the same executable.
     let link_dir = home.join("links");
     let out = Command::new(bin)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .args(["link", "--count", "2", "--dir"])
         .arg(&link_dir)
         .arg("--json")
@@ -22,66 +32,65 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert!(out.status.success(), "link failed: {:?}", out);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["links"].as_array().unwrap().len(), 3);
-    let t1 = fs::read_link(link_dir.join("agy-1")).unwrap();
-    let t2 = fs::read_link(link_dir.join("agy-2")).unwrap();
-    let tc = fs::read_link(link_dir.join("agyc")).unwrap();
-    assert_eq!(t1, t2);
-    assert_eq!(t1, tc);
+    #[cfg(unix)]
+    {
+        let t1 = fs::read_link(link_dir.join("agy-1")).unwrap();
+        let t2 = fs::read_link(link_dir.join("agy-2")).unwrap();
+        let tc = fs::read_link(link_dir.join("agyc")).unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(t1, tc);
+    }
+    #[cfg(windows)]
+    {
+        assert!(link_dir.join("agy-1.exe").is_file());
+        assert!(link_dir.join("agy-2.exe").is_file());
+        assert!(link_dir.join("agyc.exe").is_file());
+    }
 
     let link = || {
         Command::new(bin)
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .args(["link", "--count", "2", "--dir"])
             .arg(&link_dir)
             .output()
             .unwrap()
     };
     assert!(link().status.success());
-    fs::remove_file(link_dir.join("agy-1")).unwrap();
-    let auto = link_dir.join("agyc");
+    let agy1_name = if cfg!(windows) { "agy-1.exe" } else { "agy-1" };
+    let agyc_name = if cfg!(windows) { "agyc.exe" } else { "agyc" };
+    fs::remove_file(link_dir.join(agy1_name)).unwrap();
+    let auto = link_dir.join(agyc_name);
     fs::remove_file(&auto).unwrap();
     fs::write(&auto, "my launcher").unwrap();
     let conflict = link();
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("agyc"));
     assert_eq!(fs::read(&auto).unwrap(), b"my launcher");
-    assert!(!link_dir.join("agy-1").is_symlink());
-    fs::remove_file(&auto).unwrap();
-    std::os::unix::fs::symlink("other-launcher", &auto).unwrap();
-    assert!(!link().status.success());
-    assert_eq!(fs::read_link(&auto).unwrap().to_str(), Some("other-launcher"));
+    assert!(!link_dir.join(agy1_name).exists());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&auto).unwrap();
+        std::os::unix::fs::symlink("other-launcher", &auto).unwrap();
+        assert!(!link().status.success());
+        assert_eq!(fs::read_link(&auto).unwrap().to_str(), Some("other-launcher"));
+    }
 
     // 2) plan set / show / list / --clear / --json / unknown plan rejection.
-    let out = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "1", "unknown-plan"])
-        .output()
-        .unwrap();
+    let out = run_bin(&["plan", "1", "unknown-plan"]);
     assert!(!out.status.success());
 
-    let out = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "1", "20x", "--json"])
-        .output()
-        .unwrap();
+    let out = run_bin(&["plan", "1", "20x", "--json"]);
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["account"], 1);
     assert_eq!(v["plan"], "20x");
 
-    let out = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "1"])
-        .output()
-        .unwrap();
+    let out = run_bin(&["plan", "1"]);
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "20x");
 
-    let out = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "--json"])
-        .output()
-        .unwrap();
+    let out = run_bin(&["plan", "--json"]);
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 1);
@@ -89,12 +98,12 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     // 3) usage table shows PLAN column and usage --json includes plan (1x when unset)
     //    and keeps legacy numeric remaining_fraction (0.0) even when cache stores null.
     for n in [1u32, 2u32] {
-        let dir = home.join(format!(".agy-accounts/{n}"));
-        let store = dir.join(if cfg!(target_os = "macos") {
-            "gemini/antigravity-cli"
+        let dir = home.join(".agy-accounts").join(n.to_string());
+        let store = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            dir.join("gemini").join("antigravity-cli")
         } else {
-            "store"
-        });
+            dir.join("store")
+        };
         fs::create_dir_all(&store).unwrap();
         fs::write(store.join("antigravity-oauth-token-unified"), "tok").unwrap();
         let five_h_frac = if n == 1 { "0.8" } else { "null" };
@@ -109,6 +118,7 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
 
     let out = Command::new(bin)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("AGY_ACCOUNTS_NO_AUTOSTART", "1")
         .args(["usage", "--json"])
         .output()
@@ -127,6 +137,7 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
 
     let out = Command::new(bin)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("AGY_ACCOUNTS_NO_AUTOSTART", "1")
         .arg("usage")
         .output()
@@ -137,27 +148,15 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert!(text.contains("20x"));
 
     // 4) plan --clear removes plan.
-    let out = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "1", "--clear"])
-        .output()
-        .unwrap();
+    let out = run_bin(&["plan", "1", "--clear"]);
     assert!(out.status.success());
 
-    let out = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "1", "--json"])
-        .output()
-        .unwrap();
+    let out = run_bin(&["plan", "1", "--json"]);
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["plan"], "1x");
-    assert!(!home.join(".agy-accounts/1/plan").exists());
-    let all = Command::new(bin)
-        .env("HOME", &home)
-        .args(["plan", "--json"])
-        .output()
-        .unwrap();
+    assert!(!home.join(".agy-accounts").join("1").join("plan").exists());
+    let all = run_bin(&["plan", "--json"]);
     let plans: Value = serde_json::from_slice(&all.stdout).unwrap();
     assert_eq!(
         plans,

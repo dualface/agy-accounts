@@ -8,7 +8,7 @@
 
 多个账号的额度各自独立。一个账号用完了，换另一个账号接着干，不必退出登录再重新登录。
 
-`agy-accounts` 为每个账号单独保存登录凭据，并共享对话、设置、插件和历史记录。支持 Linux 和 macOS（实验性）。在 `agy-1` 里开始的对话，可以在 `agy-2` 里用 `-c` 接着继续。
+`agy-accounts` 为每个账号单独保存登录凭据，并共享对话、设置、插件和历史记录。支持 Linux、macOS（实验性）和 Windows（实验性）。在 `agy-1` 里开始的对话，可以在 `agy-2` 里用 `-c` 接着继续。
 
 ```bash
 agy-1                     # 以账号 1 运行 agy
@@ -55,11 +55,32 @@ home (agy-2)  5x    Gemini Models          weekly         0%  12-13 09:15 (in 22
 - **额度一览**：`agy-accounts usage` 列出每个账号的订阅类型及各模型组、各时间窗口的剩余比例和重置时间。
 - **账号别名**：用 `agy-accounts alias` 给账号起名，额度表里一眼认出是哪个账号。
 - **Linux 热升级**：更新 `agy-accounts` 后，正在运行的 `agy` 不用重启。
-- **参数透传**：macOS 保留账号目录参数，其余参数原样传给 `agy`。
+- **参数透传**：macOS 与 Windows 保留账号目录参数，其余参数原样传给 `agy`。
 
 ---
 
 ## 安装
+
+### Windows（实验性）
+
+需要 Windows 10/11、本机安装的 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/)（`agy.exe`）与 Rust 稳定版（或从 GitHub Releases 下载 `agy-accounts-x86_64-pc-windows-msvc.zip`）。无需管理员权限、开发者模式或 FUSE 驱动。
+
+在源码目录（PowerShell）运行以下命令：
+
+```powershell
+cargo install --path . --bin agy-accounts --locked
+agy-accounts link
+# 将 %USERPROFILE%\.local\bin 加入 PATH 后：
+agy-1 login
+agy-2 login
+agy-1 login --status
+agy-2 login --status
+```
+
+- **登录与隔离**。启动器为每个账号指定 `--gemini_dir %USERPROFILE%\.agy-accounts\<N>\gemini`，设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` 与 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，保留 `USERPROFILE`。每次启动前都会以空目录执行 `agy.exe login --status`，未明确报未登录即中止。默认按 `AGY_BIN`、`%LOCALAPPDATA%\agy\bin\agy.exe`、`%USERPROFILE%\.local\bin\agy.exe` 与 `PATH`（`agy.exe`）顺序查找 `agy.exe`。
+- **共享与安全边界**。共享目录（`conversations`、`brain`、`cache`、`config` 与 `plugins`/`agents`/`skills`/`workflows` 等）通过无需提权的 NTFS Junction 共享，`AGENTS.md` 与 `GEMINI.md` 通过硬链接共享。私有账号目录与守护进程 Named Pipe 均配置仅允许当前用户 SID 访问的显式保护 DACL；每次启动生成唯一管道名并发布到私有运行目录，客户端连接时核验管道所有者 SID。`settings.json`、`keybindings.json` 与 `history.jsonl` 由后台按三方合并同步回 `%USERPROFILE%\.gemini\antigravity-cli`。
+- **命令入口（`link`）**。`agy-accounts link` 默认在 `%USERPROFILE%\.local\bin` 创建 `agy-1.exe..agy-N.exe` 与 `agyc.exe`：同卷使用硬链接，跨卷使用无覆盖独占复制；已存在同名外部命令时拒绝覆盖。跨卷复制生成的入口在升级后需先移走旧文件，再重新运行 `agy-accounts link`。
+- **升级与未验证项**。Windows 版不支持无感热交接，升级前等所有会话结束并运行一次 `agy-accounts stop`，下次启动将拉起新版后台。交互桌面会话下的 Windows Credential Manager 隔离以及真实双账号并发扣费尚未完成交互实测，首次使用与升级 `agy.exe` 后请先核对两个账号身份与额度。
 
 ### macOS（实验性）
 
@@ -293,7 +314,7 @@ agyc -p "summarize" --output-format json # 非交互成功时不向输出流附�
 | `agy-accounts start [--json]` | 启动后台服务，已运行时复用现有进程 |
 | `agy-accounts restart [--force] [--json]` | 重启后台服务，未运行时直接启动。后台服务无响应时结束旧进程再启动新进程。有运行中的实例时默认拒绝，强制重启会中断这些实例的共享状态处理 |
 | `agy-accounts stop [--force] [--json]`               | 停止后台服务，无响应时结束其进程；有 agy 在运行时需要加 `--force`                |
-| `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令，默认 3 个，默认 `~/.local/bin` |
+| `agy-accounts link [--count N] [--dir DIR] [--json]` | 建立 `agy-1..agy-N` 和 `agyc` 命令（Windows 为 `.exe`），默认 3 个，默认 `~/.local/bin` |
 | `agy-accounts install-helper [--helper PATH] [--json]` | 仅 Linux，安装或更新本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
 | `agy-accounts uninstall-helper [--json]`             | 仅 Linux，移除本用户的挂载辅助程序 `/usr/local/libexec/agy-mount-<UID>` |
 
