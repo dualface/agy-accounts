@@ -457,7 +457,7 @@ where
     poll_loop_impl(d, policy, runner, |_| {});
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn poll_loop_with_observer<F, O>(
     d: Arc<Daemon>,
     policy: RetryPolicy,

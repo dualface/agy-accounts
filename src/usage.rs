@@ -22,7 +22,9 @@ mod retry;
 pub use refresh::RefreshCoordinator;
 pub(crate) use refresh::RefreshProgress;
 #[cfg(test)]
-pub(crate) use retry::{RetryPolicy, poll_loop_with_observer};
+pub(crate) use retry::RetryPolicy;
+#[cfg(all(test, unix))]
+pub(crate) use retry::poll_loop_with_observer;
 #[cfg(test)]
 use retry::{PollSource, RetryScheduler};
 use retry::{
@@ -249,7 +251,7 @@ pub(crate) fn run_usage(d: &Daemon, account: u32, deadline: Instant) -> Result<V
 }
 
 pub(crate) fn run_usage_command(
-    d: &Daemon,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] d: &Daemon,
     mut child: Command,
     deadline: Instant,
 ) -> Result<Vec<Group>> {
