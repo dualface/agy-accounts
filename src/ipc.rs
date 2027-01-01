@@ -293,6 +293,8 @@ mod imp {
             Ok(Stream {
                 handle: Arc::new(pipe),
                 read_timeout: Mutex::new(None),
+                #[cfg(test)]
+                on_read_pending: Arc::new(Mutex::new(None)),
             })
         }
 
@@ -309,6 +311,8 @@ mod imp {
     pub struct Stream {
         handle: Arc<OwnedHandle>,
         read_timeout: Mutex<Option<Duration>>,
+        #[cfg(test)]
+        on_read_pending: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     }
 
     impl Stream {
@@ -317,7 +321,14 @@ mod imp {
             Ok(Self {
                 handle: Arc::clone(&self.handle),
                 read_timeout: Mutex::new(timeout),
+                #[cfg(test)]
+                on_read_pending: Arc::clone(&self.on_read_pending),
             })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_on_read_pending(&self, tx: std::sync::mpsc::Sender<()>) {
+            *self.on_read_pending.lock().unwrap() = Some(tx);
         }
 
         pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
@@ -365,7 +376,12 @@ mod imp {
             let err = unsafe { GetLastError() };
             match err {
                 ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => return Ok(0),
-                ERROR_IO_PENDING => {}
+                ERROR_IO_PENDING => {
+                    #[cfg(test)]
+                    if let Some(tx) = self.on_read_pending.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
                 _ => return Err(io::Error::from_raw_os_error(err as i32)),
             }
 
@@ -477,6 +493,8 @@ mod imp {
                 let stream = Stream {
                     handle: Arc::new(OwnedHandle(h)),
                     read_timeout: Mutex::new(None),
+                    #[cfg(test)]
+                    on_read_pending: Arc::new(Mutex::new(None)),
                 };
                 if !stream.same_user() {
                     return None;
@@ -607,18 +625,19 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
 
-        let (read_started_tx, read_started_rx) = mpsc::channel();
+        let (pending_tx, pending_rx) = mpsc::channel();
+        reader.get_ref().set_on_read_pending(pending_tx);
         let (reply_tx, reply_rx) = mpsc::channel();
         let reader_thread = thread::spawn(move || {
-            read_started_tx.send(()).unwrap();
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             reply_tx.send(line).unwrap();
         });
 
-        read_started_rx.recv().unwrap();
-        // Give the reader thread time to enter pending overlapped ReadFile.
-        thread::sleep(Duration::from_millis(80));
+        // Wait until production Read::read deterministically enters ERROR_IO_PENDING.
+        pending_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("ReadFile must enter ERROR_IO_PENDING before writer sends");
         // A synchronous pipe handle would deadlock here while ReadFile is pending.
         writer.write_all(b"ping\n").unwrap();
 
