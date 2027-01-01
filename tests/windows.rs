@@ -2,9 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agy_accounts::{ipc, paths::Paths, win_sec};
 use serde_json::Value;
@@ -80,6 +80,10 @@ const FAKE_AGY_CMD: &str = concat!(
 );
 
 fn remove_tree_with_junctions(root: &Path) {
+    match win_sec::file_identity(root) {
+        Ok(Some(id)) if !id.is_reparse_point && id.is_dir => {}
+        _ => return,
+    }
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -95,6 +99,15 @@ fn remove_tree_with_junctions(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Fixture {
     home: PathBuf,
     fake_agy: PathBuf,
@@ -103,12 +116,15 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let home = std::env::temp_dir().join(format!(
-            "agy-win-it-{name}-{}-{n}",
+            "agy-win-it-{name}-{}-{nanos}-{n}",
             std::process::id()
         ));
-        remove_tree_with_junctions(&home);
-        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&home).unwrap();
         let fake_agy = home.join("fake-agy.cmd");
         fs::write(&fake_agy, FAKE_AGY_CMD).unwrap();
         let f = Self { home, fake_agy };
@@ -450,21 +466,26 @@ fn stop_terminates_unresponsive_daemon_on_timeout() {
     let fake_daemon_exe = f.home.join("agy-99.exe");
     fs::copy(std::env::current_exe().unwrap(), &fake_daemon_exe).unwrap();
 
-    let mut child = Command::new(&fake_daemon_exe)
-        .args(["--exact", "hung_daemon_helper", "--ignored"])
-        .env(HUNG_HOME_ENV, &f.home)
-        .env("USERPROFILE", &f.home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let hung_pid = child.id();
+    let mut child = ChildGuard(
+        Command::new(&fake_daemon_exe)
+            .args(["--exact", "hung_daemon_helper", "--ignored"])
+            .env(HUNG_HOME_ENV, &f.home)
+            .env("USERPROFILE", &f.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let hung_pid = child.0.id();
 
     let ready = f.home.join("hung-ready");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready.exists() {
-        assert!(child.try_wait().unwrap().is_none(), "hung helper exited early");
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "hung helper exited early"
+        );
         assert!(Instant::now() < deadline, "timed out waiting for hung helper");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -474,7 +495,10 @@ fn stop_terminates_unresponsive_daemon_on_timeout() {
     assert!(!refused.status.success(), "{refused:?}");
     let refused_json: Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(refused_json["ok"], false);
-    assert!(child.try_wait().unwrap().is_none(), "hung helper must still be alive");
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "hung helper must still be alive"
+    );
 
     // With --force, stop times out waiting for reply and terminates the wedged daemon.
     let killed = f
@@ -495,12 +519,10 @@ fn stop_terminates_unresponsive_daemon_on_timeout() {
 
     let exit_deadline = Instant::now() + Duration::from_secs(5);
     let exited = loop {
-        if child.try_wait().unwrap().is_some() {
+        if child.0.try_wait().unwrap().is_some() {
             break true;
         }
         if Instant::now() >= exit_deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             break false;
         }
         std::thread::sleep(Duration::from_millis(20));

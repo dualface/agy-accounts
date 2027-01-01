@@ -67,7 +67,10 @@ fn cli_link_plan_usage_and_help_in_temp_dir() {
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("agyc"));
     assert_eq!(fs::read(&auto).unwrap(), b"my launcher");
-    assert!(!link_dir.join(agy1_name).exists());
+    #[cfg(unix)]
+    assert!(!link_dir.join("agy-1").is_symlink());
+    #[cfg(windows)]
+    assert!(!link_dir.join("agy-1.exe").exists());
     #[cfg(unix)]
     {
         fs::remove_file(&auto).unwrap();
