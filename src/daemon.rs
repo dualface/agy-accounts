@@ -921,6 +921,8 @@ impl Daemon {
         }
         #[cfg(unix)]
         let _ = fs::remove_file(self.paths.socket());
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(self.paths.pipe_file());
         log!("daemon exiting ({reason})");
         std::process::exit(0);
     }

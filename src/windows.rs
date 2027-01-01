@@ -327,6 +327,7 @@ fn link_shared_file(real: &Path, link: &Path) -> Result<()> {
             ensure!(
                 !link_id.is_dir
                     && !link_id.is_reparse_point
+                    && link_id.volume_serial == real_id.volume_serial
                     && link_id.file_index == real_id.file_index,
                 "refusing to replace unexpected profile entry {}",
                 link.display()
@@ -426,8 +427,15 @@ pub fn prepare(paths: &Paths, n: u32, idle: bool) -> Result<()> {
     link_shared_dir(&config, &ap.gemini.join("config"))?;
     for name in ["AGENTS.md", "GEMINI.md"] {
         let file = paths.real_gemini.join(name);
+        let local = ap.gemini.join(name);
         if file_identity(&file)?.is_some_and(|id| !id.is_dir && !id.is_reparse_point) {
-            link_shared_file(&file, &ap.gemini.join(name))?;
+            link_shared_file(&file, &local)?;
+        } else if let Some(id) = file_identity(&local)? {
+            ensure!(
+                !id.is_dir && !id.is_reparse_point,
+                "refusing to replace unexpected profile entry {}",
+                local.display()
+            );
         }
     }
     for name in ["plugins", "agents", "skills", "workflows"] {
@@ -600,7 +608,7 @@ pub(crate) fn spawn_detached_daemon(
     use std::collections::BTreeMap;
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        PROCESS_INFORMATION, STARTUPINFOW,
+        DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
     let app = to_wide_null(exe.as_os_str());
@@ -658,7 +666,10 @@ pub(crate) fn spawn_detached_daemon(
             ptr::null(),
             ptr::null(),
             0,
-            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_NEW_PROCESS_GROUP
+                | DETACHED_PROCESS
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
             env_block.as_ptr().cast(),
             cwd_w.as_ptr(),
             &si,
@@ -673,6 +684,90 @@ pub(crate) fn spawn_detached_daemon(
         CloseHandle(pi.hProcess);
     }
     Ok(())
+}
+
+fn same_file_contents(a: &Path, b: &Path) -> Result<bool> {
+    let ma = fs::metadata(a)?;
+    let mb = fs::metadata(b)?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn is_reusable_win_link(
+    dest: &Path,
+    dest_id: &agy_accounts::win_sec::FileIdentity,
+    exe: &Path,
+    exe_id: &agy_accounts::win_sec::FileIdentity,
+) -> Result<bool> {
+    if dest_id.is_dir || dest_id.is_reparse_point {
+        return Ok(false);
+    }
+    if dest_id.volume_serial == exe_id.volume_serial && dest_id.file_index == exe_id.file_index {
+        return Ok(true);
+    }
+    same_file_contents(dest, exe)
+}
+
+fn copy_file_no_overwrite(src: &Path, dest: &Path) -> Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    if let Err(e) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(dest);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Create `agy-1.exe..agy-<count>.exe` and `agyc.exe` in `dir`, reusing entries
+/// that already match the running executable and refusing to replace foreign ones.
+pub(crate) fn link_commands(count: u32, dir: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe_id = file_identity(&exe)?.with_context(|| format!("inspect {}", exe.display()))?;
+    fs::create_dir_all(dir)?;
+    let links: Vec<PathBuf> = (1..=count)
+        .map(|n| dir.join(format!("agy-{n}.exe")))
+        .chain(std::iter::once(dir.join("agyc.exe")))
+        .collect();
+    let mut missing = Vec::new();
+    for dest in &links {
+        match file_identity(dest)? {
+            None => missing.push(dest),
+            Some(id) if is_reusable_win_link(dest, &id, &exe, &exe_id)? => {}
+            Some(_) => bail!("refusing to replace existing command {}", dest.display()),
+        }
+    }
+    for dest in missing {
+        match fs::hard_link(&exe, dest) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(17) =>
+            {
+                copy_file_no_overwrite(&exe, dest)
+                    .with_context(|| format!("copy {}", dest.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("link {}", dest.display())),
+        }
+    }
+    Ok((exe, links))
 }
 
 /// Remove an account directory tree safely in tests, detaching junctions first.
@@ -779,6 +874,41 @@ mod tests {
     }
 
     #[test]
+    fn prepare_refuses_unexpected_shared_file_entries_even_when_host_file_missing() {
+        // Case 1: host AGENTS.md is missing, account AGENTS.md is a plain directory.
+        let paths1 = temp_home("agents-dir");
+        let ap1 = paths1.account(1);
+        fs::create_dir_all(ap1.gemini.join("AGENTS.md")).unwrap();
+        let err1 = prepare(&paths1, 1, true).unwrap_err();
+        assert!(
+            format!("{err1:#}").contains("refusing to replace unexpected profile entry"),
+            "unexpected error: {err1:#}"
+        );
+        assert!(file_identity(&ap1.gemini.join("AGENTS.md")).unwrap().unwrap().is_dir);
+        remove_tree_with_junctions(&paths1.home);
+
+        // Case 2: host GEMINI.md is missing, account GEMINI.md is a foreign junction.
+        let paths2 = temp_home("gemini-junc");
+        let ap2 = paths2.account(1);
+        let foreign = paths2.home.join("foreign-dir");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(&ap2.gemini).unwrap();
+        create_junction(&foreign, &ap2.gemini.join("GEMINI.md")).unwrap();
+        let err2 = prepare(&paths2, 1, true).unwrap_err();
+        assert!(
+            format!("{err2:#}").contains("refusing to replace unexpected profile entry"),
+            "unexpected error: {err2:#}"
+        );
+        assert!(
+            file_identity(&ap2.gemini.join("GEMINI.md"))
+                .unwrap()
+                .unwrap()
+                .is_reparse_point
+        );
+        remove_tree_with_junctions(&paths2.home);
+    }
+
+    #[test]
     fn check_cli_rejects_gemini_dir_and_probes_fake_agy() {
         let paths = temp_home("probe");
         let fake_agy = paths.home.join("fake-agy.cmd");
@@ -803,6 +933,36 @@ mod tests {
         let bad_agy = paths.home.join("bad-agy.cmd");
         fs::write(&bad_agy, "@echo off\r\nexit /b 0\r\n").unwrap();
         assert!(check_cli(&paths, &bad_agy, &[]).is_err());
+
+        remove_tree_with_junctions(&paths.home);
+    }
+
+    #[test]
+    fn link_reuse_checks_volume_serial_and_no_overwrite_copy() {
+        let paths = temp_home("link-reuse");
+        let exe = paths.home.join("src.exe");
+        let foreign = paths.home.join("agy-1.exe");
+        fs::write(&exe, b"our-binary-bytes").unwrap();
+        fs::write(&foreign, b"foreign-cmd-bytes").unwrap();
+
+        let exe_id = file_identity(&exe).unwrap().unwrap();
+        let mut fake_cross_vol = file_identity(&foreign).unwrap().unwrap();
+        // Simulate same file_index on a different volume with different bytes.
+        fake_cross_vol.file_index = exe_id.file_index;
+        fake_cross_vol.volume_serial = exe_id.volume_serial.wrapping_add(1);
+        assert!(!is_reusable_win_link(&foreign, &fake_cross_vol, &exe, &exe_id).unwrap());
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign-cmd-bytes");
+
+        // Exclusive copy must refuse to overwrite an existing destination.
+        assert!(copy_file_no_overwrite(&exe, &foreign).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign-cmd-bytes");
+
+        // Exclusive copy succeeds when destination is absent and matches on reuse.
+        let copied = paths.home.join("copied.exe");
+        copy_file_no_overwrite(&exe, &copied).unwrap();
+        let mut copied_id = file_identity(&copied).unwrap().unwrap();
+        copied_id.volume_serial = exe_id.volume_serial.wrapping_add(1);
+        assert!(is_reusable_win_link(&copied, &copied_id, &exe, &exe_id).unwrap());
 
         remove_tree_with_junctions(&paths.home);
     }

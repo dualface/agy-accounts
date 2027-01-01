@@ -615,65 +615,9 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
 }
 
 #[cfg(windows)]
-fn same_file_contents(a: &std::path::Path, b: &std::path::Path) -> Result<bool> {
-    use std::io::Read;
-    let ma = std::fs::metadata(a)?;
-    let mb = std::fs::metadata(b)?;
-    if ma.len() != mb.len() {
-        return Ok(false);
-    }
-    let mut fa = std::fs::File::open(a)?;
-    let mut fb = std::fs::File::open(b)?;
-    let mut ba = [0u8; 65536];
-    let mut bb = [0u8; 65536];
-    loop {
-        let na = fa.read(&mut ba)?;
-        let nb = fb.read(&mut bb)?;
-        if na != nb || ba[..na] != bb[..nb] {
-            return Ok(false);
-        }
-        if na == 0 {
-            return Ok(true);
-        }
-    }
-}
-
-#[cfg(windows)]
 fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Result<i32> {
     let dir = dir.unwrap_or_else(|| paths.home.join(".local").join("bin"));
-    let exe = env::current_exe()?.canonicalize()?;
-    let exe_id = agy_accounts::win_sec::file_identity(&exe)?
-        .with_context(|| format!("inspect {}", exe.display()))?;
-    std::fs::create_dir_all(&dir)?;
-    let links: Vec<_> = (1..=count)
-        .map(|n| dir.join(format!("agy-{n}.exe")))
-        .chain(std::iter::once(dir.join("agyc.exe")))
-        .collect();
-    // Check every destination before creating any link/copy. Never replace an
-    // existing unrelated command.
-    let mut missing = Vec::new();
-    for dest in &links {
-        match agy_accounts::win_sec::file_identity(dest)? {
-            None => missing.push(dest),
-            Some(id)
-                if !id.is_dir
-                    && !id.is_reparse_point
-                    && (id.file_index == exe_id.file_index || same_file_contents(dest, &exe)?) => {}
-            Some(_) => bail!("refusing to replace existing command {}", dest.display()),
-        }
-    }
-    for dest in missing {
-        match std::fs::hard_link(&exe, dest) {
-            Ok(()) => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::CrossesDevices
-                    || e.raw_os_error() == Some(17) =>
-            {
-                std::fs::copy(&exe, dest).with_context(|| format!("copy {}", dest.display()))?;
-            }
-            Err(e) => return Err(e).with_context(|| format!("link {}", dest.display())),
-        }
-    }
+    let (exe, links) = setup::link_commands(count, &dir)?;
     if as_json {
         println!(
             "{}",

@@ -124,6 +124,11 @@ impl Paths {
     }
 
     #[cfg(windows)]
+    pub fn pipe_file(&self) -> PathBuf {
+        self.runtime.join("daemon.pipe")
+    }
+
+    #[cfg(windows)]
     pub fn pipe_name(&self) -> Result<String> {
         let sid = crate::win_sec::current_user_sid_string()?;
         let normalized_root = normalize_win_path(&self.root);

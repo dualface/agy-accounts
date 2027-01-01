@@ -135,10 +135,12 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
+    use std::fs;
     use std::io::{self, Read, Write};
     use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context, Result};
     use windows_sys::Win32::Foundation::{
@@ -166,6 +168,8 @@ mod imp {
 
     const PIPE_BUF_SIZE: u32 = 65536;
     const CONNECT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+    const PIPE_PREFIX: &str = r"\\.\pipe\agy-accounts-";
+    static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct OwnedHandle(HANDLE);
 
@@ -238,8 +242,7 @@ mod imp {
     }
 
     impl Listener {
-        pub fn bind(paths: &Paths) -> Result<Self> {
-            let pipe_name = paths.pipe_name()?;
+        fn bind_exact(pipe_name: String) -> Result<Self> {
             let wide_name = to_wide_null(OsStr::new(&pipe_name));
             let first = create_pipe_instance(&wide_name, true)
                 .with_context(|| format!("bind pipe {pipe_name}"))?;
@@ -248,6 +251,35 @@ mod imp {
                 wide_name,
                 next_pipe: Mutex::new(Some(first)),
             })
+        }
+
+        /// Bind a fresh per-start unique Named Pipe and publish its name inside
+        /// the protected `paths.runtime` directory, preventing a local user
+        /// from squatting a predictable pipe name to block daemon startup.
+        pub fn bind(paths: &Paths) -> Result<Self> {
+            fs::create_dir_all(&paths.runtime)
+                .with_context(|| format!("create runtime dir {}", paths.runtime.display()))?;
+            let pipe_file = paths.pipe_file();
+            crate::paths::check_file(&pipe_file)?;
+
+            let base = paths.pipe_name()?;
+            let mut last_err = None;
+            for _ in 0..8 {
+                let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let name = format!("{base}-{}-{nanos:x}-{seq:x}", std::process::id());
+                match Self::bind_exact(name) {
+                    Ok(listener) => {
+                        crate::atomic::write_atomic(&pipe_file, listener.pipe_name.as_bytes())
+                            .with_context(|| format!("publish pipe name {}", pipe_file.display()))?;
+                        return Ok(listener);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap())
         }
 
         pub fn pipe_name(&self) -> &str {
@@ -474,8 +506,20 @@ mod imp {
     }
 
     pub fn connect(paths: &Paths) -> Option<Stream> {
-        let pipe_name = paths.pipe_name().ok()?;
-        let wide = to_wide_null(OsStr::new(&pipe_name));
+        let pipe_file = paths.pipe_file();
+        if !crate::paths::check_file(&pipe_file).ok()? {
+            return None;
+        }
+        let pipe_name = fs::read_to_string(&pipe_file).ok()?;
+        let pipe_name = pipe_name.trim();
+        if !pipe_name.starts_with(PIPE_PREFIX) {
+            return None;
+        }
+        connect_exact(pipe_name)
+    }
+
+    fn connect_exact(pipe_name: &str) -> Option<Stream> {
+        let wide = to_wide_null(OsStr::new(pipe_name));
         let deadline = Instant::now() + CONNECT_BUSY_TIMEOUT;
         loop {
             let h = unsafe {
@@ -514,6 +558,11 @@ mod imp {
             }
             return None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_exact_for_test(pipe_name: String) -> Result<Listener> {
+        Listener::bind_exact(pipe_name)
     }
 }
 
@@ -556,8 +605,8 @@ mod tests {
         let paths = test_paths("duplex");
         let listener = Arc::new(bind(&paths).unwrap());
 
-        // Second bind on the same pipe name must fail (FILE_FLAG_FIRST_PIPE_INSTANCE).
-        assert!(bind(&paths).is_err());
+        // Binding the exact same pipe name again must fail (FILE_FLAG_FIRST_PIPE_INSTANCE).
+        assert!(imp::bind_exact_for_test(listener.pipe_name().to_string()).is_err());
 
         let srv_listener = Arc::clone(&listener);
         let server = thread::spawn(move || {
@@ -714,11 +763,25 @@ mod tests {
         };
         assert_ne!(handle, INVALID_HANDLE_VALUE);
 
-        // Client must reject the pipe because its owner SID != current TokenUser SID.
+        // Publish the foreign pipe name in daemon.pipe and verify connect rejects it.
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        std::fs::write(paths.pipe_file(), pipe_name.as_bytes()).unwrap();
         let rejected = connect(&paths).is_none();
+
+        // Meanwhile, our own bind(&paths) chooses a fresh unique pipe name and
+        // succeeds even while the predictable base name is squatted.
+        let our_listener = bind(&paths).expect("bind must bypass squatted base pipe name");
+        assert_ne!(our_listener.pipe_name(), pipe_name);
+        let srv = thread::spawn(move || {
+            let _ = our_listener.accept();
+        });
+        assert!(connect(&paths).is_some());
+        srv.join().unwrap();
+
         unsafe {
             CloseHandle(handle);
         }
+        let _ = std::fs::remove_dir_all(&paths.home);
         assert!(rejected, "connect must reject a pipe owned by another SID");
     }
 

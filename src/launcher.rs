@@ -315,7 +315,7 @@ fn resolve_agy_binary_win(
     if local_bin.is_file() {
         return Ok(local_bin);
     }
-    find_in_path_env(OsStr::new("agy"), path_env)
+    find_in_path_env(OsStr::new("agy.exe"), path_env)
         .ok_or_else(|| anyhow!("agy.exe not found; set AGY_BIN"))
 }
 
@@ -861,22 +861,27 @@ mod tests {
         let local_app = dir.join("LocalAppData");
         let local_agy = local_app.join("agy").join("bin").join("agy.exe");
         let dot_local_agy = dir.join(".local").join("bin").join("agy.exe");
-        let path_dir = dir.join("pathbin");
-        let path_agy = path_dir.join("agy.cmd");
-        let custom_agy = path_dir.join("my-agy.cmd");
+        let path_dir1 = dir.join("pathbin1");
+        let path_dir2 = dir.join("pathbin2");
+        let path_cmd = path_dir1.join("agy.cmd");
+        let path_exe = path_dir2.join("agy.exe");
+        let custom_agy = path_dir1.join("my-agy.cmd");
         std::fs::create_dir_all(local_agy.parent().unwrap()).unwrap();
         std::fs::create_dir_all(dot_local_agy.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&path_dir1).unwrap();
+        std::fs::create_dir_all(&path_dir2).unwrap();
         std::fs::write(&local_agy, b"").unwrap();
         std::fs::write(&dot_local_agy, b"").unwrap();
-        std::fs::write(&path_agy, b"").unwrap();
+        std::fs::write(&path_cmd, b"").unwrap();
+        std::fs::write(&path_exe, b"").unwrap();
         std::fs::write(&custom_agy, b"").unwrap();
+        let joined_path = env::join_paths([&path_dir1, &path_dir2]).unwrap();
 
         // 1. Bare AGY_BIN resolves via PATH with .cmd extension.
         assert_eq!(
             resolve_agy_binary_win(
                 Some(OsStr::new("my-agy")),
-                Some(path_dir.as_os_str()),
+                Some(joined_path.as_os_str()),
                 &dir,
                 Some(local_app.as_os_str()),
             )
@@ -888,7 +893,7 @@ mod tests {
         assert_eq!(
             resolve_agy_binary_win(
                 None,
-                Some(path_dir.as_os_str()),
+                Some(joined_path.as_os_str()),
                 &dir,
                 Some(local_app.as_os_str()),
             )
@@ -901,7 +906,7 @@ mod tests {
         assert_eq!(
             resolve_agy_binary_win(
                 None,
-                Some(path_dir.as_os_str()),
+                Some(joined_path.as_os_str()),
                 &dir,
                 Some(local_app.as_os_str()),
             )
@@ -909,17 +914,17 @@ mod tests {
             dot_local_agy
         );
 
-        // 4. Falls back to PATH agy.cmd when neither default exists.
+        // 4. Default PATH search skips agy.cmd in dir1 and finds agy.exe in dir2.
         std::fs::remove_file(&dot_local_agy).unwrap();
         assert_eq!(
             resolve_agy_binary_win(
                 None,
-                Some(path_dir.as_os_str()),
+                Some(joined_path.as_os_str()),
                 &dir,
                 Some(local_app.as_os_str()),
             )
             .unwrap(),
-            path_agy
+            path_exe
         );
 
         let _ = std::fs::remove_dir_all(&dir);

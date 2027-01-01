@@ -354,6 +354,7 @@ pub struct FileIdentity {
     pub is_dir: bool,
     pub is_reparse_point: bool,
     pub nlink: u32,
+    pub volume_serial: u32,
     pub file_index: u64,
     pub owner_sid: Vec<u8>,
 }
@@ -415,6 +416,7 @@ pub fn file_identity(path: &Path) -> Result<Option<FileIdentity>> {
         is_dir: (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
         is_reparse_point: (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
         nlink: info.nNumberOfLinks,
+        volume_serial: info.dwVolumeSerialNumber,
         file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
         owner_sid: unsafe { copy_sid_bytes(owner_sid) },
     }))
