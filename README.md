@@ -80,7 +80,7 @@ agy-2 login --status
 - **登录与隔离**。启动器为每个账号指定 `--gemini_dir %USERPROFILE%\.agy-accounts\<N>\gemini`，设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` 与 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，保留 `USERPROFILE`。每次启动前都会以空目录执行 `agy.exe login --status`，未明确报未登录即中止。默认按 `AGY_BIN`、`%LOCALAPPDATA%\agy\bin\agy.exe`、`%USERPROFILE%\.local\bin\agy.exe` 与 `PATH`（`agy.exe`）顺序查找 `agy.exe`。
 - **共享与安全边界**。共享目录（`conversations`、`brain`、`cache`、`config` 与 `plugins`/`agents`/`skills`/`workflows` 等）通过无需提权的 NTFS Junction 共享，`AGENTS.md` 与 `GEMINI.md` 通过硬链接共享。私有账号目录与守护进程 Named Pipe 均配置仅允许当前用户 SID 访问的显式保护 DACL；每次启动生成唯一管道名并发布到私有运行目录，客户端连接时核验管道所有者 SID。`settings.json`、`keybindings.json` 与 `history.jsonl` 由后台按三方合并同步回 `%USERPROFILE%\.gemini\antigravity-cli`。
 - **命令入口（`link`）**。`agy-accounts link` 默认在 `%USERPROFILE%\.local\bin` 创建 `agy-1.exe..agy-N.exe` 与 `agyc.exe`：同卷使用硬链接，跨卷使用无覆盖独占复制；已存在同名且内容不一致的外部命令或旧版入口时拒绝覆盖。
-- **升级与未验证项**。Windows 版不支持无感热交接，且用新版替换原 `agy-accounts.exe` 后，无论是同卷硬链接还是跨卷复制，原有的 `agy-1.exe..agy-N.exe` 与 `agyc.exe` 都会继续指向旧版文件。升级步骤：等所有会话结束并运行 `agy-accounts stop`，替换为新版 `agy-accounts.exe`，移走旧的 `agy-1.exe..agy-N.exe` 与 `agyc.exe` 后用新版主程序重新运行 `agy-accounts link`，再启动会话（`agy-accounts status` 可核对新版守护进程版本）。交互桌面会话下的 Windows Credential Manager 隔离以及真实双账号并发扣费尚未完成交互实测，首次使用与升级 `agy.exe` 后请先核对两个账号身份与额度。
+- **升级与未验证项**。Windows 版不支持无感热交接，且用新版替换原 `agy-accounts.exe` 后，无论是同卷硬链接还是跨卷复制，原有的 `agy-1.exe..agy-N.exe` 与 `agyc.exe` 都会继续指向旧版文件。升级步骤：等所有会话结束并运行 `agy-accounts stop`，替换为新版 `agy-accounts.exe`，移走安装目录中旧的 `agy-1.exe..agy-N.exe` 与 `agyc.exe` 后，用新版主程序按安装时相同的 `--count` 与 `--dir` 参数重新运行 `agy-accounts link`（默认目录与数量可直接执行 `agy-accounts link`），再启动会话（`agy-accounts status` 可核对新版守护进程版本）。交互桌面会话下的 Windows Credential Manager 隔离以及真实双账号并发扣费尚未完成交互实测，首次使用与升级 `agy.exe` 后请先核对两个账号身份与额度。
 
 ### macOS（实验性）
 
