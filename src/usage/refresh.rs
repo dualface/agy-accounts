@@ -211,10 +211,11 @@ impl RefreshCoordinator {
     }
 
     /// Release an in-flight background retry that was preempted by a GAP
-    /// deadline without publishing a result. If an on-demand caller already
-    /// joined this poll, re-enqueue it ahead of background work so it completes
-    /// with a full budget; otherwise drop the unwaited entry cleanly.
-    pub(crate) fn defer_background(&self, account: u32) {
+    /// deadline without publishing a result. Returns `true` when an on-demand
+    /// caller already joined this poll; the shared `Poll` entry stays in
+    /// `outstanding` (not yet queued in `pending`) so the caller's turn can be
+    /// re-queued via `requeue_deferred` immediately after the next account runs.
+    pub(crate) fn defer_background(&self, account: u32) -> bool {
         let mut st = self.state.lock().unwrap();
         if st.in_flight == Some(account) {
             st.in_flight = None;
@@ -223,14 +224,24 @@ impl RefreshCoordinator {
             .outstanding
             .get(&account)
             .is_some_and(|poll| Arc::strong_count(poll) > 1);
-        if has_waiters {
-            if !st.pending.contains(&account) {
-                st.pending.insert(0, account);
-            }
-        } else {
+        if !has_waiters {
             st.outstanding.remove(&account);
         }
         self.cv.notify_all();
+        has_waiters
+    }
+
+    /// Re-enqueue a deferred poll that still has waiting callers at the front
+    /// of `pending` so it executes next with a full budget.
+    pub(crate) fn requeue_deferred(&self, account: u32) {
+        let mut st = self.state.lock().unwrap();
+        if st.outstanding.contains_key(&account)
+            && st.in_flight != Some(account)
+            && !st.pending.contains(&account)
+        {
+            st.pending.insert(0, account);
+            self.cv.notify_all();
+        }
     }
 
     pub fn has_pending(&self) -> bool {

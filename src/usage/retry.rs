@@ -63,7 +63,7 @@ pub(crate) enum PollOutcome {
     NonRetryableError,
     /// A GAP-interleaved retry hit the GAP ceiling before its full poll timeout
     /// and was preempted without publishing a failure or consuming a retry slot.
-    DeferredByGap,
+    DeferredByGap { has_waiters: bool },
 }
 
 /// Which path initiated a usage poll, used to keep background retry counts
@@ -427,7 +427,7 @@ pub(crate) fn apply_poll_outcome(
     match outcome {
         PollOutcome::Succeeded => retries.on_success(account),
         PollOutcome::NonRetryableError => retries.on_non_retryable(account),
-        PollOutcome::DeferredByGap => retries.on_deferred(account, Instant::now()),
+        PollOutcome::DeferredByGap { .. } => retries.on_deferred(account, Instant::now()),
         PollOutcome::RetryableNetworkError => {
             if let Some(delay) = retries.on_network_failure(account, Instant::now(), source) {
                 log!(
@@ -543,6 +543,7 @@ fn poll_loop_impl<F, O>(
             if polled_this_round.contains(&account) {
                 continue;
             }
+            let mut deferred_urgent = Vec::new();
             if i > 0 {
                 let gap_deadline = Instant::now() + policy.round_gap;
                 on_gap_deadline(gap_deadline);
@@ -597,8 +598,15 @@ fn poll_loop_impl<F, O>(
                             outcome,
                             PollSource::BackgroundRetry,
                         );
-                        if outcome != PollOutcome::DeferredByGap {
-                            polled_this_round.insert(retry_account);
+                        match outcome {
+                            PollOutcome::DeferredByGap { has_waiters } => {
+                                if has_waiters {
+                                    deferred_urgent.push(retry_account);
+                                }
+                            }
+                            _ => {
+                                polled_this_round.insert(retry_account);
+                            }
                         }
                         continue;
                     }
@@ -621,6 +629,9 @@ fn poll_loop_impl<F, O>(
                     d.wait_poll_wake(wait);
                 }
                 if polled_this_round.contains(&account) {
+                    for acc in deferred_urgent.drain(..) {
+                        d.refresh.requeue_deferred(acc);
+                    }
                     continue;
                 }
             }
@@ -630,6 +641,9 @@ fn poll_loop_impl<F, O>(
                 super::poll_one_with_runner(&d, account, allow_inline, &policy, None, &mut runner);
             apply_poll_outcome(&mut retries, account, outcome, PollSource::RegularRound);
             polled_this_round.insert(account);
+            for acc in deferred_urgent.drain(..) {
+                d.refresh.requeue_deferred(acc);
+            }
         }
     }
 }

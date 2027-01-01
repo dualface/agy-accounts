@@ -621,8 +621,8 @@ where
         publish_for_login(d, account, &committed, result, login)
     });
     if deferred_by_gap {
-        d.refresh.defer_background(account);
-        return PollOutcome::DeferredByGap;
+        let has_waiters = d.refresh.defer_background(account);
+        return PollOutcome::DeferredByGap { has_waiters };
     }
     match &recorded {
         Ok(snapshot) => {
