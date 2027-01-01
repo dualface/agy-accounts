@@ -701,9 +701,11 @@ fn missing_agy_bin_with_503_path_does_not_retry_while_http_503_does() {
     stop_test_poller(&daemon, poller);
     fs::remove_dir_all(paths.home).unwrap();
 
-    // Real HTTP 503 error triggers inline + background backoff and recovers.
+    // Real HTTP/2.0 503 error triggers inline retries on urgent refresh and
+    // schedules background backoff retries when it persists.
     let paths2 = temp_paths("http-503");
     mark_logged_in(&paths2, 1);
+    write_usage(&paths2, &fresh_record(1, full_groups(0.5, 0.5, 0.5, 0.5)));
     let attempts2 = Arc::new(AtomicUsize::new(0));
     let calls2 = Arc::clone(&attempts2);
     let (td2, listener2) = TestDaemon::prepare(
@@ -711,7 +713,7 @@ fn missing_agy_bin_with_503_path_does_not_retry_while_http_503_does() {
         Some(Arc::new(move |_| {
             let n = calls2.fetch_add(1, Ordering::SeqCst) + 1;
             if n < 4 {
-                anyhow::bail!("HTTP 503 error");
+                anyhow::bail!("HTTP/2.0 503");
             }
             Ok(full_groups(0.6, 0.7, 0.8, 0.9))
         })),
@@ -719,6 +721,10 @@ fn missing_agy_bin_with_503_path_does_not_retry_while_http_503_does() {
         Duration::from_secs(3),
     );
     let (poller2, daemon2) = spawn_test_poller(Arc::clone(&td2.daemon), listener2, policy);
+    let rows2 = refresh_usage(&paths2, Some(1)).unwrap();
+    // Urgent refresh ran 1 initial + 2 inline retries = 3 attempts, then scheduled backoff retry #1.
+    assert!(!rows2[0].1.as_ref().unwrap().ok);
+    assert_eq!(attempts2.load(Ordering::SeqCst), 3);
     assert!(wait_until(Duration::from_secs(2), || {
         usage::load(&paths2, 1).is_some_and(|r| r.ok)
     }));
@@ -784,10 +790,14 @@ fn unresponsive_child_finishes_within_poll_timeout_budget_without_inline_retry()
 }
 
 #[test]
-fn gap_interleaved_hanging_retry_does_not_delay_next_account_past_gap_deadline() {
+fn gap_interleaved_slow_retry_defers_without_failure_or_slot_loss_and_advances_next_account() {
     use std::process::{Command, Stdio};
 
-    static BACKOFF: [Duration; 2] = [Duration::from_millis(80), Duration::from_millis(200)];
+    // Account 1's subprocess takes 280ms to return valid JSON (longer than the ~170ms
+    // remaining GAP window after the 80ms backoff + 50ms margin, shorter than 3s poll_timeout).
+    // With only 1 backoff slot, if GAP preemption wrongly consumed that slot, account 1
+    // would be exhausted and never recover after account 2 runs.
+    static BACKOFF: [Duration; 1] = [Duration::from_millis(80)];
     let policy = usage::RetryPolicy {
         poll_timeout: Duration::from_secs(3),
         min_retry_budget: Duration::from_millis(80),
@@ -796,7 +806,7 @@ fn gap_interleaved_hanging_retry_does_not_delay_next_account_past_gap_deadline()
         backoff_delays: &BACKOFF,
         round_gap: Duration::from_millis(300),
     };
-    let paths = temp_paths("gap-bound");
+    let paths = temp_paths("gap-defer");
     mark_logged_in(&paths, 1);
     mark_logged_in(&paths, 2);
     let (td, _listener) = TestDaemon::prepare(
@@ -807,50 +817,73 @@ fn gap_interleaved_hanging_retry_does_not_delay_next_account_past_gap_deadline()
     );
     let a1_calls = Arc::new(AtomicUsize::new(0));
     let a1_calls_r = Arc::clone(&a1_calls);
-    let a1_done_at = Arc::new(Mutex::new(None::<Instant>));
-    let a1_done_r = Arc::clone(&a1_done_at);
+    let gap_deadline_seen = Arc::new(Mutex::new(None::<Instant>));
+    let gap_deadline_r = Arc::clone(&gap_deadline_seen);
     let a2_started_at = Arc::new(Mutex::new(None::<Instant>));
     let a2_started_r = Arc::clone(&a2_started_at);
     let poll_d = Arc::clone(&td.daemon);
     let runner_d = Arc::clone(&td.daemon);
+    let sample_json = r#"{"status":"SUCCESS","response":"x","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.8},{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.9}]}]}}}"#;
+    let py_script = format!("import time; time.sleep(0.28); print({sample_json:?})");
     let poller = thread::spawn(move || {
-        usage::poll_loop_with_runner(poll_d, policy, move |acc, deadline| match acc {
-            1 => {
-                let n = a1_calls_r.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    *a1_done_r.lock().unwrap() = Some(Instant::now());
-                    anyhow::bail!(
-                        r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
-                    );
+        usage::poll_loop_with_observer(
+            poll_d,
+            policy,
+            move |acc, deadline| match acc {
+                1 => {
+                    let n = a1_calls_r.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        anyhow::bail!(
+                            r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#
+                        );
+                    }
+                    let mut cmd = Command::new("python3");
+                    cmd.args(["-c", &py_script])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    usage::run_usage_command(&runner_d, cmd, deadline)
                 }
-                let mut cmd = Command::new("/bin/sleep");
-                cmd.arg("30")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                usage::run_usage_command(&runner_d, cmd, deadline)
-            }
-            2 => {
-                *a2_started_r.lock().unwrap() = Some(Instant::now());
-                Ok(full_groups(0.5, 0.5, 0.5, 0.5))
-            }
-            _ => unreachable!(),
-        });
+                2 => {
+                    *a2_started_r.lock().unwrap() = Some(Instant::now());
+                    Ok(full_groups(0.5, 0.5, 0.5, 0.5))
+                }
+                _ => unreachable!(),
+            },
+            move |deadline| {
+                let mut slot = gap_deadline_r.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(deadline);
+                }
+            },
+        );
     });
 
-    assert!(wait_until(Duration::from_secs(2), || {
+    assert!(wait_until(Duration::from_secs(3), || {
         usage::load(&paths, 2).is_some_and(|r| r.ok)
+            && usage::load(&paths, 1).is_some_and(|r| r.ok)
     }));
     stop_test_poller(&td.daemon, poller);
 
-    let gap_start = a1_done_at.lock().unwrap().unwrap();
+    let gap_deadline = gap_deadline_seen.lock().unwrap().unwrap();
     let a2_start = a2_started_at.lock().unwrap().unwrap();
-    let gap_elapsed = a2_start.saturating_duration_since(gap_start);
-    assert!(a1_calls.load(Ordering::SeqCst) >= 2);
     assert!(
-        gap_elapsed < Duration::from_millis(550),
-        "account 2 was delayed past GAP deadline by hanging retry: {:?}",
-        gap_elapsed
+        a2_start >= gap_deadline,
+        "account 2 started before gap_deadline"
+    );
+    assert!(
+        a2_start.saturating_duration_since(gap_deadline) <= Duration::from_millis(80),
+        "account 2 started too late past gap_deadline: {:?}",
+        a2_start.saturating_duration_since(gap_deadline)
+    );
+    // Attempt 1 failed with EOF, attempt 2 was deferred by GAP without publishing a timeout
+    // failure or consuming the single retry slot, and attempt 3 succeeded with full budget.
+    assert_eq!(a1_calls.load(Ordering::SeqCst), 3);
+    let history = fs::read_to_string(paths.account(1).dir.join("usage-history.jsonl")).unwrap();
+    assert_eq!(
+        history.lines().count(),
+        2,
+        "GAP deferral must not publish a spurious timeout failure: {history}"
     );
     fs::remove_dir_all(paths.home).unwrap();
 }

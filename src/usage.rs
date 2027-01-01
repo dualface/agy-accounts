@@ -22,12 +22,14 @@ mod retry;
 pub use refresh::RefreshCoordinator;
 pub(crate) use refresh::RefreshProgress;
 #[cfg(test)]
-pub(crate) use retry::{RetryPolicy, poll_loop_with_runner};
+pub(crate) use retry::{RetryPolicy, poll_loop_with_observer};
 #[cfg(test)]
 use retry::{PollSource, RetryScheduler};
-use retry::{PollOutcome, is_retryable_network_error, run_usage_with_retry};
+use retry::{
+    PollOutcome, is_retryable_network_error, poll_loop_with_runner, run_usage_with_retry,
+};
 #[cfg(not(test))]
-use retry::{RetryPolicy, poll_loop_with_runner};
+use retry::RetryPolicy;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -574,14 +576,19 @@ pub(crate) fn poll_one_with_runner<F>(
 where
     F: FnMut(u32, Instant) -> Result<Vec<Group>>,
 {
-    let poll_deadline = Instant::now() + policy.poll_timeout;
-    let poll_deadline = ceiling.map_or(poll_deadline, |cap| poll_deadline.min(cap));
+    let own_deadline = Instant::now() + policy.poll_timeout;
+    let clipped_by_ceiling = ceiling.is_some_and(|cap| cap < own_deadline);
+    let poll_deadline = ceiling.map_or(own_deadline, |cap| own_deadline.min(cap));
+    let attempt_deadline = poll_deadline
+        .checked_sub(policy.finalize_margin)
+        .unwrap_or(poll_deadline);
     // Darwin cannot reattach a child poll after exec. Finish publishing
     // the result (including reservation coverage) before handing over.
     #[cfg(target_os = "macos")]
     let _poll = d.spawn_lock.read().unwrap();
     let store = d.paths.account(account).store;
     let mut outcome = PollOutcome::NonRetryableError;
+    let mut deferred_by_gap = false;
     let recorded = login_version(&store).and_then(|login| {
         let committed = d.reservations.lock().unwrap().committed_ids(account);
         let result = run_usage_with_retry(
@@ -592,6 +599,15 @@ where
             || login_unchanged(&store, &login),
             |deadline| runner(account, deadline),
         );
+        if clipped_by_ceiling
+            && let Err(e) = &result
+            && Instant::now() >= attempt_deadline
+            && is_retryable_network_error(&format!("{e:#}"))
+        {
+            deferred_by_gap = true;
+            log!("account {account}: usage retry deferred at GAP deadline; will run with full budget");
+            return Err(anyhow!("deferred at GAP deadline"));
+        }
         match &result {
             Ok(_) => outcome = PollOutcome::Succeeded,
             Err(e) => {
@@ -604,6 +620,10 @@ where
         }
         publish_for_login(d, account, &committed, result, login)
     });
+    if deferred_by_gap {
+        d.refresh.defer_background(account);
+        return PollOutcome::DeferredByGap;
+    }
     match &recorded {
         Ok(snapshot) => {
             if !snapshot.record.ok {

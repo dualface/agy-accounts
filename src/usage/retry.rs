@@ -61,6 +61,9 @@ pub(crate) enum PollOutcome {
     Succeeded,
     RetryableNetworkError,
     NonRetryableError,
+    /// A GAP-interleaved retry hit the GAP ceiling before its full poll timeout
+    /// and was preempted without publishing a failure or consuming a retry slot.
+    DeferredByGap,
 }
 
 /// Which path initiated a usage poll, used to keep background retry counts
@@ -127,17 +130,23 @@ const RETRYABLE_PATTERNS: &[&str] = &[
 ];
 
 const RETRYABLE_HTTP_STATUS_CODES: &[&str] = &["429", "502", "503", "504"];
-const HTTP_STATUS_PREFIXES: &[&str] = &[
-    "http",
-    "http/1.0",
-    "http/1.1",
-    "http/2",
-    "http/3",
-    "status",
-    "code",
-    "response",
-    "returned",
-];
+
+fn is_http_status_prefix(word: &str) -> bool {
+    if matches!(word, "http" | "status" | "code" | "response" | "returned") {
+        return true;
+    }
+    let Some(ver) = word.strip_prefix("http/") else {
+        return false;
+    };
+    let mut parts = ver.split('.');
+    let major_ok = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let minor_ok = parts
+        .next()
+        .is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    major_ok && minor_ok && parts.next().is_none()
+}
 
 fn contains_http_status_code(lower: &str, code: &str) -> bool {
     if lower == code {
@@ -161,7 +170,7 @@ fn contains_http_status_code(lower: &str, code: &str) -> bool {
                 })
                 .next()
                 .unwrap_or("");
-            if HTTP_STATUS_PREFIXES.contains(&prev_word) {
+            if is_http_status_prefix(prev_word) {
                 return true;
             }
         }
@@ -233,6 +242,18 @@ impl RetryScheduler {
 
     pub(crate) fn on_non_retryable(&mut self, account: u32) {
         self.entries.remove(&account);
+    }
+
+    /// Restore a due background retry that was preempted by a GAP ceiling
+    /// without incrementing `failed_retries`, so it runs with a full budget
+    /// once the next account proceeds.
+    pub(crate) fn on_deferred(&mut self, account: u32, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&account)
+            && !entry.exhausted
+            && entry.next_due.is_none()
+        {
+            entry.next_due = Some(now);
+        }
     }
 
     /// Record a retryable network failure for `account`.
@@ -406,6 +427,7 @@ pub(crate) fn apply_poll_outcome(
     match outcome {
         PollOutcome::Succeeded => retries.on_success(account),
         PollOutcome::NonRetryableError => retries.on_non_retryable(account),
+        PollOutcome::DeferredByGap => retries.on_deferred(account, Instant::now()),
         PollOutcome::RetryableNetworkError => {
             if let Some(delay) = retries.on_network_failure(account, Instant::now(), source) {
                 log!(
@@ -428,9 +450,34 @@ fn test_poller_stopped(_d: &Daemon) -> bool {
     false
 }
 
-pub(crate) fn poll_loop_with_runner<F>(d: Arc<Daemon>, policy: RetryPolicy, mut runner: F)
+pub(crate) fn poll_loop_with_runner<F>(d: Arc<Daemon>, policy: RetryPolicy, runner: F)
 where
     F: FnMut(u32, Instant) -> Result<Vec<Group>>,
+{
+    poll_loop_impl(d, policy, runner, |_| {});
+}
+
+#[cfg(test)]
+pub(crate) fn poll_loop_with_observer<F, O>(
+    d: Arc<Daemon>,
+    policy: RetryPolicy,
+    runner: F,
+    on_gap_deadline: O,
+) where
+    F: FnMut(u32, Instant) -> Result<Vec<Group>>,
+    O: FnMut(Instant),
+{
+    poll_loop_impl(d, policy, runner, on_gap_deadline);
+}
+
+fn poll_loop_impl<F, O>(
+    d: Arc<Daemon>,
+    policy: RetryPolicy,
+    mut runner: F,
+    mut on_gap_deadline: O,
+) where
+    F: FnMut(u32, Instant) -> Result<Vec<Group>>,
+    O: FnMut(Instant),
 {
     let mut retries = RetryScheduler::new(policy.backoff_delays);
     let min_gap_window = policy.gap_retry_min_window();
@@ -498,6 +545,7 @@ where
             }
             if i > 0 {
                 let gap_deadline = Instant::now() + policy.round_gap;
+                on_gap_deadline(gap_deadline);
                 loop {
                     if test_poller_stopped(&d) {
                         return;
@@ -549,7 +597,9 @@ where
                             outcome,
                             PollSource::BackgroundRetry,
                         );
-                        polled_this_round.insert(retry_account);
+                        if outcome != PollOutcome::DeferredByGap {
+                            polled_this_round.insert(retry_account);
+                        }
                         continue;
                     }
                     d.clear_poll_wake();

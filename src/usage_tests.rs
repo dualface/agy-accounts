@@ -292,6 +292,11 @@ fn retryable_network_error_classification_covers_positive_and_negative_sets() {
         "HTTP 502 error",
         "HTTP 503 error",
         "HTTP 504 error",
+        "HTTP/1.0 502",
+        "HTTP/1.1 504",
+        "HTTP/2 429",
+        "HTTP/2.0 503",
+        "HTTP/3.0 429",
         "429",
         "502",
         "503",
@@ -324,6 +329,7 @@ fn retryable_network_error_classification_covers_positive_and_negative_sets() {
         "agy not found; set AGY_BIN",
         "os error 503",
         "failed on /opt/http-503/bin/agy",
+        "failed on /opt/http/2.0-503/bin/agy",
         "usage output is not JSON",
         "usage output has no groups",
         "group has no buckets",
@@ -509,10 +515,13 @@ fn retry_scheduler_backoff_exhaustion_reset_and_ordering() {
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(14)), None);
     // Equal due times break ties by lowest account number.
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), Some(1));
+    // A GAP deferral restores the pending retry without consuming a retry slot.
+    sched.on_deferred(1, t0 + Duration::from_secs(29));
     assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), Some(2));
-    assert_eq!(sched.pop_due(t0 + Duration::from_secs(15)), None);
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(30)), Some(1));
+    assert_eq!(sched.pop_due(t0 + Duration::from_secs(30)), None);
 
-    // Account 1 executes all 4 background retries (15s, 30s, 60s, 120s) before exhausting.
+    // Account 1 still executes all 4 background retries (15s, 30s, 60s, 120s) before exhausting.
     assert_eq!(
         sched.on_network_failure(1, t0 + Duration::from_secs(15), PollSource::BackgroundRetry),
         Some(Duration::from_secs(30))

@@ -33,12 +33,12 @@ struct RefreshState {
 
 impl RefreshState {
     fn start(&mut self, account: u32) {
-        self.outstanding
+        let _ = self
+            .outstanding
             .entry(account)
             .or_default()
             .start_order
-            .set(self.next_start_order)
-            .expect("poll started twice");
+            .set(self.next_start_order);
         self.next_start_order += 1;
         self.in_flight = Some(account);
     }
@@ -206,6 +206,29 @@ impl RefreshCoordinator {
             poll.result
                 .set(recorded.map_err(|e| format!("{e:#}")))
                 .expect("poll completed twice");
+        }
+        self.cv.notify_all();
+    }
+
+    /// Release an in-flight background retry that was preempted by a GAP
+    /// deadline without publishing a result. If an on-demand caller already
+    /// joined this poll, re-enqueue it ahead of background work so it completes
+    /// with a full budget; otherwise drop the unwaited entry cleanly.
+    pub(crate) fn defer_background(&self, account: u32) {
+        let mut st = self.state.lock().unwrap();
+        if st.in_flight == Some(account) {
+            st.in_flight = None;
+        }
+        let has_waiters = st
+            .outstanding
+            .get(&account)
+            .is_some_and(|poll| Arc::strong_count(poll) > 1);
+        if has_waiters {
+            if !st.pending.contains(&account) {
+                st.pending.insert(0, account);
+            }
+        } else {
+            st.outstanding.remove(&account);
         }
         self.cv.notify_all();
     }
