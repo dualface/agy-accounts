@@ -20,6 +20,7 @@ use crate::log;
 use crate::merge::{merge_json, merge_lines};
 use crate::proto::InstanceStatus;
 
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +74,7 @@ pub struct Shared {
     write_lock: Mutex<()>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct InstanceSnap {
     pub id: u64,
@@ -84,6 +86,7 @@ pub struct InstanceSnap {
     pub bases: Vec<(String, Vec<u8>)>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegistrySnap {
     pub next_id: u64,
@@ -98,6 +101,7 @@ fn static_name(name: &str) -> Option<&'static str> {
 }
 
 impl Shared {
+    #[cfg(unix)]
     pub fn snapshot(&self) -> RegistrySnap {
         let reg = self.registry.lock().unwrap();
         RegistrySnap {
@@ -128,6 +132,7 @@ impl Shared {
         }
     }
 
+    #[cfg(unix)]
     pub fn restore(_real: PathBuf, snap: RegistrySnap) -> Self {
         let mut reg = Registry {
             next_id: snap.next_id,

@@ -1,5 +1,5 @@
 use agy_accounts::{home, ipc, paths};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod agyc_tests;
 mod alias;
 mod daemon;
@@ -9,6 +9,9 @@ mod fs;
 mod handover;
 #[cfg(target_os = "macos")]
 #[path = "macos_handover.rs"]
+mod handover;
+#[cfg(target_os = "windows")]
+#[path = "windows_handover.rs"]
 mod handover;
 #[cfg(target_os = "linux")]
 mod helper;
@@ -24,6 +27,9 @@ mod service;
 mod setup;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
+mod setup;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
 mod setup;
 mod shared;
 mod upgrade;
@@ -58,6 +64,15 @@ pub(crate) fn write_log(message: std::fmt::Arguments<'_>) {
 }
 
 const ABOUT: &str = "Run agy under several accounts at once with shared conversations.";
+
+#[cfg(target_os = "windows")]
+const LONG_ABOUT: &str = "Run agy with a private Gemini directory and file-based login per account.
+Share conversations and plugins via NTFS junctions, and merge settings,
+keybindings and history. Use agy-<N> to choose an account or agyc to select
+by plan and quota. Run agyc --version to query agy directly without selecting
+an account. Requires agy.exe with --gemini_dir and
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE support. After upgrading, wait for sessions
+to finish and run agy-accounts stop once.";
 
 #[cfg(target_os = "macos")]
 const LONG_ABOUT: &str = "Run agy with a private Gemini directory and file-based login per account.
@@ -380,11 +395,17 @@ fn main() -> ExitCode {
 fn real_main() -> Result<i32> {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    if launcher::is_auto_argv0(&argv0) {
+    let internal_cli = env::var_os(launcher::INTERNAL_CLI_ENV).is_some();
+    if internal_cli {
+        // SAFETY: Called at startup before any threads are spawned. Removing
+        // the marker ensures it is never inherited by user-launched agy.
+        unsafe { env::remove_var(launcher::INTERNAL_CLI_ENV) };
+    }
+    if !internal_cli && launcher::is_auto_argv0(&argv0) {
         let paths = Paths::from_env()?;
         return launcher::run_auto(&paths, args.collect());
     }
-    if let Some(account) = launcher::account_from_argv0(&argv0) {
+    if !internal_cli && let Some(account) = launcher::account_from_argv0(&argv0) {
         let paths = Paths::from_env()?;
         return launcher::run(&paths, account, args.collect());
     }
@@ -500,7 +521,7 @@ fn status(paths: &Paths, as_json: bool) -> Result<i32> {
     }
     let aliases = alias::load_all(paths);
     for a in &r.accounts {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let state = "profile";
         #[cfg(target_os = "linux")]
         let state = if a.mounted { "mounted" } else { "not mounted" };
@@ -538,6 +559,7 @@ fn stop(paths: &Paths, force: bool, as_json: bool) -> Result<i32> {
     Ok(if ok { 0 } else { 1 })
 }
 
+#[cfg(unix)]
 fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Result<i32> {
     let dir = dir.unwrap_or_else(|| paths.home.join(".local/bin"));
     let installed = env::current_exe()?.canonicalize()?;
@@ -575,6 +597,82 @@ fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Resul
     for link in missing {
         std::os::unix::fs::symlink(&exe, link)
             .with_context(|| format!("link {}", link.display()))?;
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "target": exe.to_string_lossy(),
+                "links": links.iter().map(|link| link.to_string_lossy()).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        for l in &links {
+            println!("{} -> {}", l.display(), exe.display());
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(windows)]
+fn same_file_contents(a: &std::path::Path, b: &std::path::Path) -> Result<bool> {
+    use std::io::Read;
+    let ma = std::fs::metadata(a)?;
+    let mb = std::fs::metadata(b)?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = std::fs::File::open(a)?;
+    let mut fb = std::fs::File::open(b)?;
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn link(paths: &Paths, count: u32, dir: Option<PathBuf>, as_json: bool) -> Result<i32> {
+    let dir = dir.unwrap_or_else(|| paths.home.join(".local").join("bin"));
+    let exe = env::current_exe()?.canonicalize()?;
+    let exe_id = agy_accounts::win_sec::file_identity(&exe)?
+        .with_context(|| format!("inspect {}", exe.display()))?;
+    std::fs::create_dir_all(&dir)?;
+    let links: Vec<_> = (1..=count)
+        .map(|n| dir.join(format!("agy-{n}.exe")))
+        .chain(std::iter::once(dir.join("agyc.exe")))
+        .collect();
+    // Check every destination before creating any link/copy. Never replace an
+    // existing unrelated command.
+    let mut missing = Vec::new();
+    for dest in &links {
+        match agy_accounts::win_sec::file_identity(dest)? {
+            None => missing.push(dest),
+            Some(id)
+                if !id.is_dir
+                    && !id.is_reparse_point
+                    && (id.file_index == exe_id.file_index || same_file_contents(dest, &exe)?) => {}
+            Some(_) => bail!("refusing to replace existing command {}", dest.display()),
+        }
+    }
+    for dest in missing {
+        match std::fs::hard_link(&exe, dest) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::CrossesDevices
+                    || e.raw_os_error() == Some(17) =>
+            {
+                std::fs::copy(&exe, dest).with_context(|| format!("copy {}", dest.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("link {}", dest.display())),
+        }
     }
     if as_json {
         println!(

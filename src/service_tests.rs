@@ -98,8 +98,8 @@ impl FakeDaemon {
         self.child.try_wait().unwrap().is_none()
     }
 
-    fn pid(&self) -> Pid {
-        Pid::from_child(&self.child)
+    fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     fn refusal(&mut self) -> String {

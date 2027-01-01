@@ -8,19 +8,23 @@
 //! hands over to compatible versions without disconnecting sessions (see `handover`).
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs;
 use std::io::{BufReader, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+#[cfg(windows)]
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,14 +81,20 @@ pub(crate) struct Daemon {
     pub(crate) gate: Arc<RwLock<()>>,
     pub(crate) mounts: Mutex<HashMap<u32, Mount>>,
     pub(crate) setup_lock: Mutex<()>,
+    #[cfg(unix)]
     pub(crate) conns: Mutex<HashMap<u64, RawFd>>,
+    #[cfg(unix)]
     pub(crate) listener_fd: RawFd,
+    #[cfg(unix)]
     pub(crate) lock_fd: OwnedFd,
+    #[cfg(windows)]
+    pub(crate) _handles: crate::service::WinDaemonHandles,
     pub(crate) handovers: u32,
     pub(crate) wake: (Mutex<bool>, Condvar),
     pub(crate) poll_wake: (Mutex<bool>, Condvar),
     /// Read-held around every child spawn; write-held by a handover while
     /// descriptors have close-on-exec cleared.
+    #[cfg(unix)]
     pub(crate) spawn_lock: RwLock<()>,
     pub(crate) reservations: Mutex<ReservationBook>,
     pub(crate) refresh: usage::RefreshCoordinator,
@@ -126,28 +136,18 @@ pub(crate) fn fuse_config_gemini(account: u32) -> Config {
 }
 
 pub fn run(paths: Paths) -> Result<()> {
+    #[cfg(unix)]
     crate::home::validate(&paths.home)?;
     #[cfg(target_os = "macos")]
     setup::runtime(&paths)?;
     #[cfg(target_os = "linux")]
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&paths.runtime)?;
-    #[cfg(target_os = "linux")]
-    fs::set_permissions(&paths.runtime, fs::Permissions::from_mode(0o700))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(paths.lock())?;
-    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
-        return Ok(());
+    {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&paths.runtime)?;
+        fs::set_permissions(&paths.runtime, fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(target_os = "macos")]
-    crate::service::record_pid(&lock)?;
+    let Some(lock) = crate::service::acquire_daemon_lock(&paths)? else {
+        return Ok(());
+    };
     let listener = ipc::bind(&paths)?;
     log!("daemon started (pid {})", std::process::id());
     let daemon = Arc::new(Daemon {
@@ -157,12 +157,18 @@ pub fn run(paths: Paths) -> Result<()> {
         gate: Arc::new(RwLock::new(())),
         mounts: Mutex::new(HashMap::new()),
         setup_lock: Mutex::new(()),
+        #[cfg(unix)]
         conns: Mutex::new(HashMap::new()),
+        #[cfg(unix)]
         listener_fd: listener.as_raw_fd(),
-        lock_fd: OwnedFd::from(lock),
+        #[cfg(unix)]
+        lock_fd: lock,
+        #[cfg(windows)]
+        _handles: lock,
         handovers: 0,
         wake: (Mutex::new(false), Condvar::new()),
         poll_wake: (Mutex::new(false), Condvar::new()),
+        #[cfg(unix)]
         spawn_lock: RwLock::new(()),
         reservations: Mutex::new(ReservationBook::default()),
         refresh: usage::RefreshCoordinator::new(),
@@ -179,9 +185,11 @@ pub fn run(paths: Paths) -> Result<()> {
     serve(daemon, listener)
 }
 
-pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
+pub fn resume(paths: Paths, state_fd: i32) -> Result<()> {
     let (daemon, listener) = handover::resume(paths, state_fd)?;
-    serve(daemon, ipc::Listener::from_unix_listener(listener))
+    #[cfg(unix)]
+    let listener = ipc::Listener::from_unix_listener(listener);
+    serve(daemon, listener)
 }
 
 fn serve(daemon: Arc<Daemon>, listener: ipc::Listener) -> Result<()> {
@@ -271,7 +279,7 @@ impl Daemon {
         Ok(Response::Refreshed { records })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn prepare_and_mount_locked(&self, account: u32) -> Result<()> {
         #[cfg(test)]
         if self.test_skip_mount {
@@ -292,7 +300,7 @@ impl Daemon {
     }
 
     // The setup lock serializes merges into the host's files across accounts.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn flush_profiles(&self) {
         for account in self.mounts.lock().unwrap().keys() {
             if let Err(e) = setup::flush(&self.paths, *account) {
@@ -387,6 +395,20 @@ impl Daemon {
         self.instance_gone(instance_id);
     }
 
+    #[cfg(unix)]
+    fn track_conn(&self, id: u64, stream: &ipc::Stream) {
+        self.conns.lock().unwrap().insert(id, stream.as_raw_fd());
+    }
+    #[cfg(windows)]
+    fn track_conn(&self, _id: u64, _stream: &ipc::Stream) {}
+
+    #[cfg(unix)]
+    fn untrack_conn(&self, id: u64) {
+        self.conns.lock().unwrap().remove(&id);
+    }
+    #[cfg(windows)]
+    fn untrack_conn(&self, _id: u64) {}
+
     pub(crate) fn serve_conn(&self, stream: ipc::Stream) -> Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
@@ -409,15 +431,12 @@ impl Daemon {
                         Err(e) => Err(e),
                         Ok(()) => {
                             let id = self.shared.register(account, pid, cwd.clone());
-                            self.conns
-                                .lock()
-                                .unwrap()
-                                .insert(id, reader.get_ref().as_raw_fd());
+                            self.track_conn(id, reader.get_ref());
                             let mountpoint = self.paths.account(account).mnt.display().to_string();
                             match proto::send(&mut writer, &Response::Ready { mountpoint }) {
                                 Ok(()) => Ok(id),
                                 Err(e) => {
-                                    self.conns.lock().unwrap().remove(&id);
+                                    self.untrack_conn(id);
                                     self.shared.unregister(id);
                                     self.wake_reaper();
                                     return Err(e);
@@ -555,10 +574,7 @@ impl Daemon {
                         }
                         Ok(()) => {
                             let id = self.shared.register(account, pid, cwd.clone());
-                            self.conns
-                                .lock()
-                                .unwrap()
-                                .insert(id, reader.get_ref().as_raw_fd());
+                            self.track_conn(id, reader.get_ref());
                             self.reservations
                                 .lock()
                                 .unwrap()
@@ -575,7 +591,7 @@ impl Daemon {
                             ) {
                                 Ok(()) => Ok(id),
                                 Err(e) => {
-                                    self.conns.lock().unwrap().remove(&id);
+                                    self.untrack_conn(id);
                                     self.shared.unregister(id);
                                     self.reservations.lock().unwrap().release(reservation_id);
                                     self.wake_reaper();
@@ -643,9 +659,9 @@ impl Daemon {
 
     pub(crate) fn instance_gone(&self, id: u64) {
         // Snapshot the registry and its connection descriptors as one unit.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let _setup = self.setup_lock.lock().unwrap();
-        self.conns.lock().unwrap().remove(&id);
+        self.untrack_conn(id);
         self.shared.unregister(id);
         let released = self
             .reservations
@@ -656,7 +672,7 @@ impl Daemon {
             log!("instance {id} exited before launch commit; released {released} reservation(s)");
         }
         log!("instance {id} exited");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.wake_poller();
         self.wake_reaper();
     }
@@ -796,14 +812,14 @@ impl Daemon {
             self.wait_for_wake(wait);
             let now = Instant::now();
             let setup = self.setup_lock.lock().unwrap();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             self.flush_profiles();
             let mut mounts = self.mounts.lock().unwrap();
             let mut idle_mounts = Vec::new();
             wait = None;
             for (account, m) in mounts.iter_mut() {
                 if self.shared.instance_count(*account) > 0 {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
                     {
                         wait = Some(Duration::from_secs(1));
                     }
@@ -823,7 +839,7 @@ impl Daemon {
                 .filter_map(|a| mounts.remove(&a).map(|m| (a, m)))
                 .collect();
             drop(mounts);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             drop(detached);
             #[cfg(target_os = "linux")]
             for (account, m) in detached {
@@ -891,7 +907,7 @@ impl Daemon {
     /// Exit now. Mounts are detached without waiting; exiting closes the FUSE
     /// connections, and stale mount points are cleared on the next mount.
     fn shutdown_locked(&self, _setup: std::sync::MutexGuard<'_, ()>, reason: &str) -> ! {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.flush_profiles();
         #[cfg(target_os = "linux")]
         let mounts = self.mounts.lock().unwrap();
@@ -903,6 +919,7 @@ impl Daemon {
             }
             fusermount_unmount(&ap.mnt);
         }
+        #[cfg(unix)]
         let _ = fs::remove_file(self.paths.socket());
         log!("daemon exiting ({reason})");
         std::process::exit(0);

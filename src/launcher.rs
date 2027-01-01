@@ -1,12 +1,16 @@
 //! `agy-N` and `agyc`: register with the daemon, then run agy in a private
 //! Linux mount namespace or a private macOS Gemini directory.
 
+#[cfg(unix)]
 use rustix::fs::{Access, Mode, OFlags, access, openat};
 use std::env;
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{BufReader, IsTerminal};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +25,14 @@ use crate::proto::{self, Request, Response};
 use crate::select::{self, ResolvedModel, SelectionReport};
 
 pub const ACCOUNT_ENV: &str = "AGY_ACCOUNT";
+/// Set on self-spawned internal CLI invocations (`daemon`, `run <N>`) so a
+/// hardlinked `agy-1.exe` / `agyc.exe` bypasses `argv[0]` account dispatch.
+pub const INTERNAL_CLI_ENV: &str = "AGY_ACCOUNTS_INTERNAL_CLI";
+/// Set when spawning the Windows daemon detached with `bInheritHandles = FALSE`
+/// so the daemon attaches its own `daemon.log` handle instead of inheriting
+/// parent shell stdout/stderr pipes.
+#[cfg(windows)]
+pub const DAEMON_LOG_ENV: &str = "AGY_ACCOUNTS_DAEMON_LOG";
 
 /// Connect to the daemon, accepting only a peer running as this user.
 pub fn connect(paths: &Paths) -> Option<ipc::Stream> {
@@ -37,6 +49,7 @@ pub fn check_spawn_allowed() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn connect_or_spawn(paths: &Paths) -> Result<ipc::Stream> {
     if let Some(s) = connect(paths) {
         return Ok(s);
@@ -120,6 +133,60 @@ pub fn connect_or_spawn(paths: &Paths) -> Result<ipc::Stream> {
     ))
 }
 
+#[cfg(windows)]
+pub fn connect_or_spawn(paths: &Paths) -> Result<ipc::Stream> {
+    if let Some(s) = connect(paths) {
+        return Ok(s);
+    }
+    check_spawn_allowed()?;
+    crate::home::validate(&paths.home)?;
+    crate::setup::private_root(paths)?;
+
+    // Serialize concurrent first-time daemon spawns using a startup lock file.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let start_lock_path = paths.root.join(".daemon-start.lock");
+    crate::paths::check_file(&start_lock_path)?;
+    let _start_lock = {
+        let f = crate::service::open_lock_file(&start_lock_path)?;
+        loop {
+            if crate::service::try_lock_exclusive(&f)? {
+                break f;
+            }
+            if let Some(s) = connect(paths) {
+                return Ok(s);
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for daemon startup");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    if let Some(s) = connect(paths) {
+        return Ok(s);
+    }
+
+    let exe = env::current_exe().context("locate own executable")?;
+    let resolved_agy = if env::var_os("AGY_BIN").is_some() {
+        Some(agy_binary(paths)?)
+    } else {
+        None
+    };
+    crate::setup::spawn_detached_daemon(&exe, &paths.root, resolved_agy.as_deref())?;
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_deadline {
+        if let Some(s) = connect(paths) {
+            return Ok(s);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(anyhow!(
+        "daemon did not come up; see {}",
+        paths.log().display()
+    ))
+}
+
+#[cfg(unix)]
 fn find_in_path_env(name: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
     path_env.and_then(|p| {
         env::split_paths(p)
@@ -128,6 +195,7 @@ fn find_in_path_env(name: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
     })
 }
 
+#[cfg(unix)]
 fn ensure_executable(path: &Path, label: &str) -> Result<()> {
     if !path.is_file() {
         bail!("{label} not found at {}", path.display());
@@ -137,6 +205,7 @@ fn ensure_executable(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn resolve_agy_binary(
     agy_bin: Option<&OsStr>,
     path_env: Option<&OsStr>,
@@ -164,6 +233,92 @@ fn resolve_agy_binary(
     Ok(found)
 }
 
+#[cfg(windows)]
+fn ensure_executable(path: &Path, label: &str) -> Result<()> {
+    if !path.is_file() {
+        bail!("{label} not found at {}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn find_win_in_dir(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if Path::new(name).extension().is_none() {
+        for ext in ["exe", "cmd", "bat"] {
+            let mut candidate = name.to_os_string();
+            candidate.push(".");
+            candidate.push(ext);
+            let p = dir.join(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_in_path_env(name: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    path_env.and_then(|p| env::split_paths(p).find_map(|d| find_win_in_dir(&d, name)))
+}
+
+#[cfg(windows)]
+fn resolve_agy_binary(
+    agy_bin: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    home: &Path,
+) -> Result<PathBuf> {
+    resolve_agy_binary_win(agy_bin, path_env, home, env::var_os("LOCALAPPDATA").as_deref())
+}
+
+#[cfg(windows)]
+fn resolve_agy_binary_win(
+    agy_bin: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    home: &Path,
+    local_app_data: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if let Some(p) = agy_bin {
+        let s = p.to_string_lossy();
+        let has_sep = s.contains('\\') || s.contains('/') || s.contains(':');
+        let resolved = if !has_sep {
+            find_in_path_env(p, path_env)
+                .ok_or_else(|| anyhow!("AGY_BIN {} not found in PATH", Path::new(p).display()))?
+        } else {
+            let direct = PathBuf::from(p);
+            if direct.is_file() {
+                direct
+            } else if direct.extension().is_none() {
+                ["exe", "cmd", "bat"]
+                    .into_iter()
+                    .map(|ext| direct.with_extension(ext))
+                    .find(|c| c.is_file())
+                    .unwrap_or(direct)
+            } else {
+                direct
+            }
+        };
+        ensure_executable(&resolved, "AGY_BIN")?;
+        return Ok(resolved);
+    }
+    if let Some(local_app) = local_app_data {
+        let candidate = Path::new(local_app).join("agy").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let local_bin = home.join(".local").join("bin").join("agy.exe");
+    if local_bin.is_file() {
+        return Ok(local_bin);
+    }
+    find_in_path_env(OsStr::new("agy"), path_env)
+        .ok_or_else(|| anyhow!("agy.exe not found; set AGY_BIN"))
+}
+
 pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
     let agy_bin = env::var_os("AGY_BIN");
     let path_env = env::var_os("PATH");
@@ -173,27 +328,27 @@ pub(crate) fn agy_binary(paths: &Paths) -> Result<PathBuf> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Backend<'a> {
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(all(test, unix), target_os = "linux"))]
     Helper(&'a str),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     Profile(&'a Paths),
 }
 
 impl Backend<'_> {
     fn describe(self) -> String {
         match self {
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(any(all(test, unix), target_os = "linux"))]
             Self::Helper(path) => {
                 format!("start {path} (run agy-accounts install-helper or make install)")
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Profile(_) => "start agy with the account's Gemini directory".into(),
         }
     }
 
     fn command(self, account: u32, agy: &Path) -> Command {
         match self {
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(any(all(test, unix), target_os = "linux"))]
             Self::Helper(helper) => {
                 let mut cmd = Command::new(helper);
                 cmd.arg(account.to_string())
@@ -201,7 +356,7 @@ impl Backend<'_> {
                     .arg(agy);
                 cmd
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Profile(paths) => crate::setup::command(agy, &paths.account(account).gemini),
         }
     }
@@ -242,13 +397,17 @@ fn build_command(
     let mut cmd = backend.command(account, agy);
     let trust = serde_json::json!({ "trustedWorkspaces": trusted_workspaces(cwd) }).to_string();
     cmd.env(ACCOUNT_ENV, account.to_string())
-        .arg("--dangerously-skip-permissions")
+        .env_remove(INTERNAL_CLI_ENV);
+    #[cfg(windows)]
+    cmd.env_remove(DAEMON_LOG_ENV);
+    cmd.arg("--dangerously-skip-permissions")
         .arg("--settings")
         .arg(trust)
         .args(agy_args);
     cmd
 }
 
+#[cfg(unix)]
 fn wait_for_child(mut child: std::process::Child) -> Result<i32> {
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
@@ -258,6 +417,22 @@ fn wait_for_child(mut child: std::process::Child) -> Result<i32> {
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ignore_ctrl_c(ctrl_type: u32) -> windows_sys::Win32::Foundation::BOOL {
+    use windows_sys::Win32::System::Console::CTRL_C_EVENT;
+    if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
+}
+
+#[cfg(windows)]
+fn wait_for_child(mut child: std::process::Child) -> Result<i32> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe {
+        SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1);
+    }
+    let status = child.wait()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> {
@@ -272,7 +447,7 @@ pub fn run(paths: &Paths, account: u32, agy_args: Vec<OsString>) -> Result<i32> 
     let agy = agy_binary(paths)?;
     #[cfg(target_os = "linux")]
     let backend = Backend::Helper(&mount_helper_path());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let backend = {
         crate::setup::check_cli(paths, &agy, &agy_args)?;
         Backend::Profile(paths)
@@ -299,8 +474,17 @@ pub(crate) fn run_with_backend(
 
 pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
     if agy_args == ["--version"] {
+        #[cfg(unix)]
         return Err(Command::new(agy_binary(paths)?).arg("--version").exec())
             .context("exec agy --version");
+        #[cfg(windows)]
+        {
+            let child = Command::new(agy_binary(paths)?)
+                .arg("--version")
+                .spawn()
+                .context("spawn agy --version")?;
+            return wait_for_child(child);
+        }
     }
     if let Some(cur) = env::var_os(ACCOUNT_ENV) {
         bail!(
@@ -320,7 +504,7 @@ pub fn run_auto(paths: &Paths, agy_args: Vec<OsString>) -> Result<i32> {
         )?;
         Backend::Helper(&helper)
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let backend = {
         crate::setup::check_cli(paths, &agy, &agy_args)?;
         Backend::Profile(paths)
@@ -564,12 +748,25 @@ fn register(paths: &Paths, account: u32, cwd: &Path) -> Result<Registration> {
     }
 }
 
+fn normalize_argv0_stem(argv0: &OsStr) -> Option<String> {
+    let name = Path::new(argv0).file_name()?.to_str()?;
+    #[cfg(windows)]
+    {
+        let lower = name.to_ascii_lowercase();
+        Some(lower.strip_suffix(".exe").unwrap_or(&lower).to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(name.to_string())
+    }
+}
+
 pub fn is_auto_argv0(argv0: &OsStr) -> bool {
-    Path::new(argv0).file_name().and_then(OsStr::to_str) == Some("agyc")
+    normalize_argv0_stem(argv0).as_deref() == Some("agyc")
 }
 
 pub fn account_from_argv0(argv0: &OsStr) -> Option<u32> {
-    let name = Path::new(argv0).file_name()?.to_str()?;
+    let name = normalize_argv0_stem(argv0)?;
     let n = name.strip_prefix("agy-")?;
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
         return None;
@@ -595,8 +792,21 @@ mod tests {
         assert_eq!(account_from_argv0(OsStr::new("agy-0")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy-accounts")), None);
         assert_eq!(account_from_argv0(OsStr::new("agy")), None);
+
+        #[cfg(windows)]
+        {
+            assert!(is_auto_argv0(OsStr::new(r"C:\Users\u\.local\bin\agyc.exe")));
+            assert!(is_auto_argv0(OsStr::new("AGYC.EXE")));
+            assert_eq!(
+                account_from_argv0(OsStr::new(r"C:\Users\u\.local\bin\agy-3.exe")),
+                Some(3)
+            );
+            assert_eq!(account_from_argv0(OsStr::new("AGY-15.EXE")), Some(15));
+            assert_eq!(account_from_argv0(OsStr::new("agy-accounts.exe")), None);
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolves_bare_agy_bin_via_path_and_checks_executability() {
         use std::os::unix::fs::PermissionsExt;
@@ -641,5 +851,77 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_agy_binary_priority_order() {
+        let dir = std::env::temp_dir().join(format!("agy-win-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local_app = dir.join("LocalAppData");
+        let local_agy = local_app.join("agy").join("bin").join("agy.exe");
+        let dot_local_agy = dir.join(".local").join("bin").join("agy.exe");
+        let path_dir = dir.join("pathbin");
+        let path_agy = path_dir.join("agy.cmd");
+        let custom_agy = path_dir.join("my-agy.cmd");
+        std::fs::create_dir_all(local_agy.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dot_local_agy.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::write(&local_agy, b"").unwrap();
+        std::fs::write(&dot_local_agy, b"").unwrap();
+        std::fs::write(&path_agy, b"").unwrap();
+        std::fs::write(&custom_agy, b"").unwrap();
+
+        // 1. Bare AGY_BIN resolves via PATH with .cmd extension.
+        assert_eq!(
+            resolve_agy_binary_win(
+                Some(OsStr::new("my-agy")),
+                Some(path_dir.as_os_str()),
+                &dir,
+                Some(local_app.as_os_str()),
+            )
+            .unwrap(),
+            custom_agy
+        );
+
+        // 2. Default prefers %LOCALAPPDATA%\agy\bin\agy.exe.
+        assert_eq!(
+            resolve_agy_binary_win(
+                None,
+                Some(path_dir.as_os_str()),
+                &dir,
+                Some(local_app.as_os_str()),
+            )
+            .unwrap(),
+            local_agy
+        );
+
+        // 3. Falls back to %USERPROFILE%\.local\bin\agy.exe when LocalAppData copy absent.
+        std::fs::remove_file(&local_agy).unwrap();
+        assert_eq!(
+            resolve_agy_binary_win(
+                None,
+                Some(path_dir.as_os_str()),
+                &dir,
+                Some(local_app.as_os_str()),
+            )
+            .unwrap(),
+            dot_local_agy
+        );
+
+        // 4. Falls back to PATH agy.cmd when neither default exists.
+        std::fs::remove_file(&dot_local_agy).unwrap();
+        assert_eq!(
+            resolve_agy_binary_win(
+                None,
+                Some(path_dir.as_os_str()),
+                &dir,
+                Some(local_app.as_os_str()),
+            )
+            .unwrap(),
+            path_agy
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

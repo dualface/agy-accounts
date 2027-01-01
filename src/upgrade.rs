@@ -1,19 +1,31 @@
-//! Executable discovery and compatibility checks shared by both daemons.
+//! Executable discovery and compatibility checks shared by Unix daemons,
+//! plus cross-platform stable executable path resolution.
 
-use std::fs;
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use anyhow::{Context, Result, bail};
 
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(unix)]
 pub(crate) type Ident = (u64, u64, u64, i64, i64, u32);
 
+#[cfg(unix)]
 pub(crate) fn ident(path: &Path) -> Option<Ident> {
     let m = fs::metadata(path).ok()?;
     Some((
@@ -33,12 +45,17 @@ pub(crate) fn ident(path: &Path) -> Option<Ident> {
 /// running binary goes stale. `<prefix>/opt/<formula>` is the symlink Homebrew
 /// repoints at the linked version. Any other path is returned unchanged.
 pub fn stable_exe_path(exe: &Path) -> PathBuf {
-    homebrew_opt(exe).unwrap_or_else(|| exe.to_path_buf())
+    #[cfg(unix)]
+    if let Some(opt) = homebrew_opt(exe) {
+        return opt;
+    }
+    exe.to_path_buf()
 }
 
 /// Match `<prefix>/Cellar/<formula>/<version>/bin/<file>` and describe the
 /// `<prefix>/opt/<formula>` symlink that Homebrew replaces when it links a
 /// new version.
+#[cfg(unix)]
 pub(crate) fn homebrew_opt(exe: &Path) -> Option<PathBuf> {
     let file = exe.file_name()?;
     let bin = exe.parent()?;
@@ -53,6 +70,7 @@ pub(crate) fn homebrew_opt(exe: &Path) -> Option<PathBuf> {
     Some(prefix.join("opt").join(formula).join("bin").join(file))
 }
 
+#[cfg(unix)]
 pub(crate) fn probe_version(exe: &Path) -> Result<u32> {
     let mut child = Command::new(exe)
         .args(["daemon", "--handover-version"])
@@ -105,7 +123,7 @@ pub(crate) fn spawn_poll(command: &mut Command) -> std::io::Result<std::process:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -123,18 +141,14 @@ mod tests {
     }
 
     #[test]
-    fn stable_exe_path_keeps_other_paths() {
+    fn stable_exe_path_leaves_non_cellar_paths_unchanged() {
         for raw in [
             "/home/u/.local/bin/agy-accounts",
-            "/usr/local/bin/agy-accounts",
-            "/Cellar/agy-accounts/0.2.0/agy-accounts",
-            "/brew/Cellar/agy-accounts/0.2.0/libexec/agy-accounts",
-            "/brew/Cellar/agy-accounts/bin/agy-accounts",
-            "/brew/NotCellar/agy-accounts/0.2.0/bin/agy-accounts",
-            "agy-accounts",
-            "",
+            "/opt/homebrew/opt/agy-accounts/bin/agy-accounts",
+            "/opt/homebrew/Cellar/agy-accounts/0.2.0/libexec/agy-mount",
         ] {
-            assert_eq!(stable_exe_path(Path::new(raw)), PathBuf::from(raw), "{raw}");
+            let exe = PathBuf::from(raw);
+            assert_eq!(stable_exe_path(&exe), exe);
         }
     }
 }

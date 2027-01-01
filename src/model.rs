@@ -4,7 +4,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -221,10 +220,12 @@ fn is_non_interactive_subcommand(arg: &str) -> bool {
 }
 
 fn split_flag_eq(arg: &OsStr) -> Option<(&str, OsString)> {
-    let bytes = arg.as_bytes();
+    let bytes = arg.as_encoded_bytes();
     let eq = bytes.iter().position(|b| *b == b'=')?;
     let flag = std::str::from_utf8(&bytes[..eq]).ok()?;
-    let val = OsString::from_vec(bytes[eq + 1..].to_vec());
+    // SAFETY: `b'='` is an ASCII byte, so splitting after it preserves valid
+    // platform-encoded (UTF-8 / WTF-8) OsStr boundaries.
+    let val = unsafe { OsString::from_encoded_bytes_unchecked(bytes[eq + 1..].to_vec()) };
     Some((flag, val))
 }
 
@@ -243,7 +244,7 @@ fn scan_agy_args(args: &[OsString]) -> Result<ScannedArgs> {
         if arg == "--" {
             break;
         }
-        let bytes = arg.as_bytes();
+        let bytes = arg.as_encoded_bytes();
         if !bytes.starts_with(b"-") || bytes == b"-" {
             if let Some(s) = arg.to_str()
                 && is_non_interactive_subcommand(s)
