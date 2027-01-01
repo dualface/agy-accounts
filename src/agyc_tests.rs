@@ -203,7 +203,7 @@ impl TestDaemon {
             for stream in listener.incoming().flatten() {
                 let d = Arc::clone(&accept_d);
                 thread::spawn(move || {
-                    let _ = d.serve_conn(stream);
+                    let _ = d.serve_conn(crate::ipc::Stream::from_unix_stream(stream));
                 });
             }
         });

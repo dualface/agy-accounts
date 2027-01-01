@@ -1,3 +1,4 @@
+use agy_accounts::{home, ipc, paths};
 #[cfg(test)]
 mod agyc_tests;
 mod alias;
@@ -11,11 +12,9 @@ mod handover;
 mod handover;
 #[cfg(target_os = "linux")]
 mod helper;
-mod home;
 mod launcher;
 mod merge;
 mod model;
-mod paths;
 mod plan;
 mod proto;
 mod reservation;
@@ -33,7 +32,6 @@ mod usage;
 use std::env;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -610,7 +608,7 @@ fn open_refresh(
     paths: &Paths,
     account: Option<u32>,
     progress: bool,
-) -> Result<BufReader<UnixStream>> {
+) -> Result<BufReader<ipc::Stream>> {
     let mut stream = launcher::connect_or_spawn(paths)?;
     proto::send(&mut stream, &Request::Refresh { account, progress })?;
     Ok(BufReader::new(stream))

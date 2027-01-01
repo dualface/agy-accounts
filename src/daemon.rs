@@ -16,7 +16,6 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -25,7 +24,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::Result;
 #[cfg(target_os = "linux")]
 use fuser::{BackgroundSession, Config, InitFlags, MountOption, Session, Version};
 use jiff::Timestamp;
@@ -33,6 +34,7 @@ use jiff::Timestamp;
 #[cfg(target_os = "linux")]
 use crate::fs::{AgyFs, State};
 use crate::handover;
+use crate::ipc;
 use crate::log;
 use crate::paths::Paths;
 use crate::plan::{self, PlanConfig};
@@ -146,9 +148,7 @@ pub fn run(paths: Paths) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     crate::service::record_pid(&lock)?;
-    let sock = paths.socket();
-    let _ = fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
+    let listener = ipc::bind(&paths)?;
     log!("daemon started (pid {})", std::process::id());
     let daemon = Arc::new(Daemon {
         shared: Arc::new(Shared::new(paths.real.clone())),
@@ -181,19 +181,19 @@ pub fn run(paths: Paths) -> Result<()> {
 
 pub fn resume(paths: Paths, state_fd: RawFd) -> Result<()> {
     let (daemon, listener) = handover::resume(paths, state_fd)?;
-    serve(daemon, listener)
+    serve(daemon, ipc::Listener::from_unix_listener(listener))
 }
 
-fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
+fn serve(daemon: Arc<Daemon>, listener: ipc::Listener) -> Result<()> {
     let reaper = Arc::clone(&daemon);
     thread::spawn(move || reaper.reap_loop());
     let watcher = Arc::clone(&daemon);
     thread::spawn(move || handover::watch_exe(watcher));
     let poller = Arc::clone(&daemon);
     thread::spawn(move || usage::poll_loop(poller));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) if !same_user(&s) => log!("rejected a connection from another user"),
+    loop {
+        match listener.accept() {
+            Ok(s) if !s.same_user() => log!("rejected a connection from another user"),
             Ok(s) => {
                 let d = Arc::clone(&daemon);
                 thread::spawn(move || {
@@ -205,7 +205,6 @@ fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
             Err(e) => log!("accept failed: {e}"),
         }
     }
-    Ok(())
 }
 
 impl Daemon {
@@ -324,7 +323,7 @@ impl Daemon {
         self.ensure_mount(account)
     }
 
-    pub(crate) fn watch_instance_conn(&self, instance_id: u64, mut reader: BufReader<UnixStream>) {
+    pub(crate) fn watch_instance_conn(&self, instance_id: u64, mut reader: BufReader<ipc::Stream>) {
         #[cfg(test)]
         struct WatcherGuard<'a>(&'a std::sync::atomic::AtomicUsize);
         #[cfg(test)]
@@ -388,7 +387,7 @@ impl Daemon {
         self.instance_gone(instance_id);
     }
 
-    pub(crate) fn serve_conn(&self, stream: UnixStream) -> Result<()> {
+    pub(crate) fn serve_conn(&self, stream: ipc::Stream) -> Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
         let Some(req) = proto::recv::<_, Request>(&mut reader)? else {
@@ -908,19 +907,6 @@ impl Daemon {
         log!("daemon exiting ({reason})");
         std::process::exit(0);
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn same_user(s: &UnixStream) -> bool {
-    let (mut uid, mut gid) = (0, 0);
-    // getpeereid writes the peer IDs for a connected Unix domain socket.
-    let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-    rc == 0 && uid == rustix::process::getuid().as_raw()
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn same_user(s: &UnixStream) -> bool {
-    rustix::net::sockopt::socket_peercred(s).is_ok_and(|c| c.uid == rustix::process::getuid())
 }
 
 /// Wait until the kernel reports the FUSE connection behind `fd` as gone.

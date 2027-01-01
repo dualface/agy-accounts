@@ -7,7 +7,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::ipc;
 use crate::paths::Paths;
 use crate::proto::{self, Request, Response};
 use crate::select::{self, ResolvedModel, SelectionReport};
@@ -23,9 +23,8 @@ use crate::select::{self, ResolvedModel, SelectionReport};
 pub const ACCOUNT_ENV: &str = "AGY_ACCOUNT";
 
 /// Connect to the daemon, accepting only a peer running as this user.
-pub fn connect(paths: &Paths) -> Option<UnixStream> {
-    let s = UnixStream::connect(paths.socket()).ok()?;
-    crate::daemon::same_user(&s).then_some(s)
+pub fn connect(paths: &Paths) -> Option<ipc::Stream> {
+    ipc::connect(paths)
 }
 
 pub fn check_spawn_allowed() -> Result<()> {
@@ -38,7 +37,7 @@ pub fn check_spawn_allowed() -> Result<()> {
     Ok(())
 }
 
-pub fn connect_or_spawn(paths: &Paths) -> Result<UnixStream> {
+pub fn connect_or_spawn(paths: &Paths) -> Result<ipc::Stream> {
     if let Some(s) = connect(paths) {
         return Ok(s);
     }
@@ -443,7 +442,7 @@ pub fn preview_select(paths: &Paths, resolved: &ResolvedModel) -> Result<Selecti
     }
 }
 
-pub(crate) type Registration = (UnixStream, BufReader<UnixStream>);
+pub(crate) type Registration = (ipc::Stream, BufReader<ipc::Stream>);
 
 pub(crate) struct AcquiredSession {
     pub(crate) account: u32,

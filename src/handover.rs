@@ -589,7 +589,7 @@ pub(crate) fn resume_inner(
         daemon.conns.lock().unwrap().insert(id, fd);
         let d = Arc::clone(&daemon);
         thread::spawn(move || {
-            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            let stream = crate::ipc::Stream::from_unix_stream(unsafe { UnixStream::from_raw_fd(fd) });
             d.watch_instance_conn(id, BufReader::new(stream));
         });
     }

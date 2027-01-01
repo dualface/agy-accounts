@@ -213,6 +213,7 @@ pub fn resume(paths: Paths, state_fd: RawFd) -> Result<(Arc<Daemon>, UnixListene
     });
     for (id, stream) in streams {
         let d = Arc::clone(&daemon);
+        let stream = crate::ipc::Stream::from_unix_stream(stream);
         thread::spawn(move || d.watch_instance_conn(id, BufReader::new(stream)));
     }
     log!(

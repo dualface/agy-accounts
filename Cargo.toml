@@ -9,13 +9,30 @@ license = "MIT"
 anyhow = "1.0.105"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 jiff = "1.1.1"
-libc = "0.2.191"
-rustix = { version = "1", features = ["fs", "process", "net", "mount", "event", "thread"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+rustix = { version = "1", features = ["fs", "process", "net", "mount", "event", "thread"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.19", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 # Vendored fuser 0.19.0 with Session::resume_fd / negotiated_state for
 # daemon handover (see vendor/fuser/PATCHES.md).

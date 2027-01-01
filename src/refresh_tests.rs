@@ -72,7 +72,11 @@ fn text_refresh_flushes_progress_and_each_account_before_the_next_finishes() {
         Duration::from_secs(5),
     );
     let server = Arc::clone(&td.daemon);
-    let handler = thread::spawn(move || server.serve_conn(listener.accept().unwrap().0));
+    let handler = thread::spawn(move || {
+        server.serve_conn(crate::ipc::Stream::from_unix_stream(
+            listener.accept().unwrap().0,
+        ))
+    });
     let poller = thread::spawn(move || usage::poll_pending_batch(&td.daemon));
     let (writer, reader) = UnixStream::pair().unwrap();
     reader
@@ -125,7 +129,11 @@ fn text_refresh_accepts_a_batch_from_an_older_daemon() {
     let server = Arc::clone(&td.daemon);
     let poller = thread::spawn(move || usage::poll_pending_batch(&td.daemon));
     let handler = thread::spawn(move || {
-        server.serve_conn(listener.accept().unwrap().0).unwrap();
+        server
+            .serve_conn(crate::ipc::Stream::from_unix_stream(
+                listener.accept().unwrap().0,
+            ))
+            .unwrap();
         let record: usage::CachedRecord = serde_json::from_reader(
             File::open(server.paths.account(1).dir.join("usage.json")).unwrap(),
         )
@@ -300,7 +308,11 @@ fn batch_rechecks_earlier_logins_after_the_last_poll() {
     // Process just the requested batch. An automatic rescan of the replaced
     // login could otherwise start writing again while the fixture is removed.
     let server = Arc::clone(&td.daemon);
-    let handler = thread::spawn(move || server.serve_conn(listener.accept().unwrap().0));
+    let handler = thread::spawn(move || {
+        server.serve_conn(crate::ipc::Stream::from_unix_stream(
+            listener.accept().unwrap().0,
+        ))
+    });
     let poller = thread::spawn(move || usage::poll_pending_batch(&td.daemon));
     let rows = refresh_usage(&paths, None).unwrap();
     handler.join().unwrap().unwrap();
